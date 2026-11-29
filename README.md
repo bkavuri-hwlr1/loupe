@@ -94,13 +94,15 @@ Open a new terminal after installing. For checkout-only development,
 `uv sync --all-extras` followed by `uv run loupe` works too. `loupe demo`
 previews the conversation display without a model connection.
 
-Before upgrading, let active tasks finish, exit Loupe terminals, and stop every
-profile's daemon with `loupe daemon stop` and `loupe --profile NAME daemon stop`.
+Before upgrading, let active tasks finish. Type `/detach` in each conversation
+you want to resume and save the command it prints. `/exit` and Ctrl+D close a
+conversation permanently. Stop every profile's daemon with `loupe daemon stop`
+and `loupe --profile NAME daemon stop`.
 Old daemons predating cross-profile authority ignore the new checkout lock.
 Upgrade only after they stop; the next conversation starts the new daemon.
 For Homebrew, set `HOMEBREW_NO_INSTALL_CLEANUP=1` during upgrade so cleanup does
 not remove an interpreter still in use. See the
-[0.1.0a4 upgrade notes](docs/release-notes/0.1.0a4.md), and the
+[0.1.0a5 upgrade notes](docs/release-notes/0.1.0a5.md), and the
 [0.1.0a3 notes](docs/release-notes/0.1.0a3.md) when coming from 0.1.0a2 or
 earlier. CI tests an existing profile against the candidate code with the
 [in-place upgrade check](tests/fixtures/upgrade_in_place/README.md).
