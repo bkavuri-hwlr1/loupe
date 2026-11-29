@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -135,14 +136,19 @@ def test_six_claim_only_rpc_requests_fit_default_timeout_with_slow_regime_observ
             server = RpcServer(paths.socket, paths.profile_id, service.handle)
             await server.start()
             try:
-                return list(
-                    await asyncio.gather(
-                        *(
-                            asyncio.to_thread(submit, index)
-                            for index in range(len(clients))
+                # Real CLI clients run outside the daemon. If these blocking clients
+                # take all of its default executor's threads, Git discovery waits
+                # for a client to time out before the first task can be admitted.
+                loop = asyncio.get_running_loop()
+                with ThreadPoolExecutor(max_workers=len(clients)) as client_pool:
+                    return list(
+                        await asyncio.gather(
+                            *(
+                                loop.run_in_executor(client_pool, submit, index)
+                                for index in range(len(clients))
+                            )
                         )
                     )
-                )
             finally:
                 await server.close()
 
