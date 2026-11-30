@@ -5,8 +5,9 @@ Date: 2026-10-13, extended 2026-10-16, 2026-10-22, 2026-10-24, 2026-10-30 and
 `main` after #38, #39 and #41 and are merged (through #56). Waves 4–7 started
 from `main` at #56 and are merged (through #72). Waves 8–11 started from `main`
 at #72 and shipped in 0.1.0a3 (through #85). Wave 12 started from `main` at
-#86 and is merged (through #95); 0.1.0a4 is prepared from it (D5). Wave 13
-starts from `main` after that preparation (#99).
+#86 and is merged (through #95); 0.1.0a4 shipped from it on November 18,
+2026 (D5). Wave 13 started from `main` after that preparation (#99);
+0.1.0a5 is prepared from what has merged (D6).
 
 The remaining work, split into packages that separate sessions can run at the
 same time. Each package is sized for one session, names the files it may
@@ -75,6 +76,12 @@ plan is fully implemented, so this wave draws on three other sources:
 | G5 | Claim-free start for new checkouts: design and ADR | Authority | M | — | — (docs only) | 13 |
 | E2 | Live provider checks (*live*) | Reliability | S | your sign-in, by 2026-12-11 | — | 13 |
 | D6 | Release 0.1.0a5 | Operations | S | C24 merged | — | after C24 |
+
+**Status (2026-11-28).** C24 (#102), E4 (#104) and G5 (#106) are merged.
+C23 (#103) merged its first step only: a private-index tree builder with the
+exact-base, attribute and filter checks. The commit and ref, migration 35, the
+CLI option and the docs remain. F6 (#105) froze its protocol and lexical
+draw; the embedding run remains. E2 has not run. D6 prepares 0.1.0a5.
 
 **Wave 13, all at once:** C24, C23, F6, E4, G5 and E2. No two of them share
 a hot file. Start C24 first if sessions are limited: it repairs behavior that
@@ -1894,6 +1901,21 @@ merged; do not wait for the rest.
 **Done when.** The notes say the 20,000-path limit is lifted and how a stuck
 checkout recovers, and after the `v0.1.0a5` tag the tap's workflow upgrades
 from 0.1.0a4 on both Mac architectures.
+
+**Prepared.**
+
+- **Version.** `0.1.0a5` in `pyproject.toml`, `src/llm_cli/__init__.py` and
+  `uv.lock`. There are no new migrations; the stored 0.1.0a2 profile test
+  still requires migration 34.
+- **Contents.** C24 raises the checkout limits. E4 tests upgrades in CI, G5
+  records the accepted design, and C23 builds the Git tree internally.
+  Commit export from the CLI and F6's embedding results are still pending.
+- **Upgrade check.** E4's job upgrades from 0.1.0a4 on every pull request.
+  It also passed locally on 2026-11-28 against this candidate.
+- **Release notes.** [`release-notes/0.1.0a5.md`](release-notes/0.1.0a5.md),
+  including how a checkout stuck under 0.1.0a4 recovers.
+- **Tap.** `packaging/homebrew/publish.yml` matched the tap's `main` on
+  2026-11-28, so the handoff needs no sync.
 
 ## Lane E — reliability
 

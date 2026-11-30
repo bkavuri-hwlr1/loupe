@@ -57,9 +57,10 @@ the remaining planned capabilities are listed below.
   inventory entries, with 100,000 ceilings. Compact bounded path metadata and
   streamed Git classification preserve complete inventory/alias/runtime
   evidence without raising byte, depth or time limits. Count settings also
-  govern safe points, refresh/switch snapshots, authority handoff/cutover
-  observations and mandatory private-value cleanup. Count refusals name the
-  setting; previews honor the profile default and explicit flag precedence.
+  govern safe points, refresh/switch snapshots and mandatory private-value
+  cleanup. Ownership handoff and cutover use separate fixed limits of 100,000
+  and 50,000 source paths respectively (C24). Isolated admission count
+  refusals name the setting. Previews honor the profile default and explicit flags.
   Larger process workspaces still retain ordinary unknown output when the
   separately bounded classifier cannot prove cleanup authority, while known
   private copies and value seeds retire only after complete bounded scrubbing.
@@ -1374,12 +1375,18 @@ profile with the pinned release's locked dependencies, from 0.1.0a4 onward.
 CI runs it on Linux for pull requests and on Linux and Apple Silicon for
 release tags (E4).
 
-Wave 13 is planned in [`parallel-work-plan.md`](parallel-work-plan.md#at-a-glance-wave-13):
-checkouts above 20,000 source paths, which stop accepting tasks after the
-daemon releases them or restarts (C24; a known limit in 0.1.0a4), commit and
-branch exports (C23), a conclusive retrieval rerun (F6), the in-place upgrade
-check in CI (E4), a design for starting new checkouts claim-free (G5) and
-E2's live run.
+Wave 13 is in progress; see [`parallel-work-plan.md`](parallel-work-plan.md#at-a-glance-wave-13).
+C24 (checkouts above 20,000 source paths keep working), E4 (the in-place
+upgrade check in CI) and G5 (the claim-free start design) are merged. C23
+merged its first step, building an exact-base Git tree for an export; commit
+and branch exports are not yet available from the CLI. F6 froze its protocol
+but has not run the embedding comparison. E2's live run still waits for
+provider sign-ins.
+
+0.1.0a5 is prepared from what Wave 13 has merged; see its
+[release notes](release-notes/0.1.0a5.md). It lifts 0.1.0a4's 20,000-path
+limit and adds no migrations. A profile built by the unmodified 0.1.0a4
+source upgraded in place and kept working (D6).
 
 [ADR 0011](adr/0011-claim-free-start-for-new-checkouts.md) accepts claim-free
 first registration for new checkouts (2026-11-18). It references C24's measured

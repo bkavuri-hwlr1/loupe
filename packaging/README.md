@@ -15,18 +15,22 @@ an account. Run Loupe in your Git project or use `/cd PATH` inside the app.
 
 ## Update
 
-Finish active tasks and exit open Loupe terminals. Stop the daemon for each
-profile you use, then upgrade:
+Finish active tasks, then type `/detach` in each conversation you want to resume.
+Save the command it prints. `/exit` and Ctrl+D close the conversation permanently.
+
+Optionally back up each profile's databases with `loupe db backup` or
+`loupe --profile NAME db backup`. Stop the default daemon with `loupe daemon stop`
+and every named profile's daemon with `loupe --profile NAME daemon stop`.
+A daemon-unavailable message from the stop command means it is already stopped.
 
 ```sh
-loupe daemon stop
-brew update
-brew upgrade loupe
+HOMEBREW_NO_INSTALL_CLEANUP=1 brew update
+HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade loupe
 ```
 
-For another profile, use `loupe --profile NAME daemon stop`. A message saying
-the daemon is unavailable means it is already stopped. Your next task starts
-the updated daemon. Profiles, logins, and saved sessions are preserved.
+This keeps the old interpreter available if you missed a running daemon. Run
+your saved resume command after upgrading. To find an open session's ID, use
+`loupe --profile NAME session list --repo PATH`.
 
 ## Remove
 
