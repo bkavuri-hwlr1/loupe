@@ -1383,10 +1383,14 @@ and branch exports are not yet available from the CLI. F6 froze its protocol
 but has not run the embedding comparison. E2's live run still waits for
 provider sign-ins.
 
-0.1.0a5 is prepared from what Wave 13 has merged; see its
-[release notes](release-notes/0.1.0a5.md). It lifts 0.1.0a4's 20,000-path
-limit and adds no migrations. A profile built by the unmodified 0.1.0a4
-source upgraded in place and kept working (D6).
+0.1.0a5 shipped C24's large-checkout handoff fix and E4's CI upgrade check to
+Homebrew on November 30, 2026; see its
+[release notes](release-notes/0.1.0a5.md). The `v0.1.0a5` tag is on `8445e0f`,
+and the tap's workflow upgraded from 0.1.0a4 and passed its smoke tests on
+Apple Silicon and Intel. It lifts 0.1.0a4's 20,000-path limit and adds no
+migrations. The [in-place upgrade check](../tests/fixtures/upgrade_in_place/README.md)
+now defaults to upgrading from 0.1.0a5 (retaining 0.1.0a4 as the other pinned
+source).
 
 [ADR 0011](adr/0011-claim-free-start-for-new-checkouts.md) accepts claim-free
 first registration for new checkouts (2026-11-18). It references C24's measured
