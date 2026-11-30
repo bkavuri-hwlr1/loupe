@@ -122,10 +122,10 @@ def test_0_1_0a2_profile_upgrades_without_checkout_cutover(
                 assert applied == [
                     (m.version, m.name, m.checksum) for m in CONTROL_MIGRATIONS
                 ]
-                # Migrations 20-34 lie between 0.1.0a2 and this version; 0.1.0a5
-                # adds none. The floor catches removal of the last migration,
-                # which the contiguous-set check cannot.
-                assert applied[-1][0] >= 34
+                # Migrations 20-35 lie between 0.1.0a2 and this version. The
+                # floor catches removal of the last migration, which the
+                # contiguous-set check cannot.
+                assert applied[-1][0] >= 35
                 checkouts = connection.execute(
                     "SELECT canonical_path FROM checkouts"
                 ).fetchall()

@@ -784,12 +784,15 @@ and every retry, for example `loupe --profile work session switch SESSION_ID
 ## Export source changes
 
 Export a held task proposal, a staged workspace candidate, or a published batch
-without publishing it again or creating a Git commit:
+as a portable patch, a content-addressed bundle, or an explicit Git commit (and
+optional new local branch) without publishing it again:
 
 ```sh
 loupe change export TASK_ID --to /absolute/new-change.patch
 loupe change export CANDIDATE_ID --kind candidate --format bundle --to /absolute/new-change.json
 loupe --json change export BATCH_ID --kind batch --to /absolute/new-batch.patch --intent export-review-1
+loupe change export TASK_ID --format commit --branch review/my-change --message "Export reviewed change"
+loupe --json change export BATCH_ID --format commit --onto HEAD~1 --intent export-commit-1
 ```
 
 Loupe infers the source kind when the ID is unambiguous. Use `--kind proposal`,
@@ -813,8 +816,38 @@ its exact before identity and a null body reference. This is an exchange format;
 Loupe does not provide a bundle import command. Each final artifact is limited
 to 64 MiB.
 
-`--to` must name a new file with an existing parent. Loupe never overwrites an
-existing destination, including an unrelated file with identical contents.
+`--format commit` builds one exact-base Git commit in a temporary private index
+and prints its commit ID and target reference. Loupe never commits on its own
+during tasks or publication; this format runs only when explicitly requested:
+
+- `--branch NAME` creates the new local branch `refs/heads/NAME` at the exported
+  commit. Without `--branch`, Loupe records an internal reference under
+  `refs/llm-coord/exports/` so Git garbage collection keeps the commit reachable.
+- `--onto REV` selects the parent commit; the default is the checkout's current
+  `HEAD` commit.
+- `--message TEXT` sets the commit message; if omitted, Loupe writes a default
+  message naming only the source kind and ID.
+- Each changed path's recorded before identity must match that path in the parent
+  commit (content, mode, symlink target or absence). Mismatches are refused with
+  the affected paths and a pointer to `--onto` or a patch export; Loupe does not
+  perform a three-way merge. Paths subject to Git content conversions
+  (`.gitattributes` filters/EOL/ident or `core.autocrlf`) and explicit directory
+  markers are refused.
+- Commit export never modifies `HEAD`, the checkout index, the working tree, any
+  existing branch or tag, or remotes. Existing or checked-out branch names are
+  refused and never moved. Git hooks and commit signing do not run. Open sessions
+  and native watchers do not treat the export's ref as an outside Git operation
+  or source edit.
+- Author and committer identities come from Git's configured identity
+  (`user.name` and `user.email`, with repository config overriding user global
+  config); Loupe refuses clearly when identity is unset.
+- `--to` and `--into-checkout` are valid only with `--format patch` or `bundle`;
+  `--branch`, `--onto`, and `--message` require `--format commit`. Pushing, pull
+  requests, and multi-commit series exports remain outside this command.
+
+For file formats (`patch` and `bundle`), `--to` must name a new file with an
+existing parent. Loupe never overwrites an existing destination, including an
+unrelated file with identical contents.
 It publishes with a hard link, which cannot replace a file, so the destination's
 filesystem must support hard links. On exFAT, FAT and some network shares the
 export is refused with that reason and leaves no temporary file behind.
@@ -823,15 +856,17 @@ bytes are staged privately in its Git administration and must be on the same
 filesystem as the destination. Private workspaces, Git administration and Loupe
 storage remain unavailable as destinations. The resulting file is owner-only.
 Runtime files and source containing recognized secrets or retained private
-runtime values are refused with a path-only reason. Exported bodies never enter
-the export journal or operational logs; screened artifacts remain in the
-profile's private export storage.
+runtime values are refused with a path-only reason across all formats. Exported
+bodies never enter the export journal or operational logs; screened artifacts
+remain in the profile's private export storage.
 
 Use a stable `--intent ID` and the same profile when a script may retry. Retrying
-the same ID, source,
-format and destination resumes its durable receipt and returns metadata for the
-same complete file. A crash leaves either no destination or the complete
-artifact; a matching retry does not replace or write that file again. A refusal
-includes the intent ID for an unchanged retry. Changed arguments require a new
-intent. Changed staging files, destination files or parent identities require
+the same ID and arguments resumes its durable receipt: for file exports it
+returns metadata for the same complete file without rewriting it; for commit
+exports the intent fixes the parent commit, identity, message, target ref, and
+commit timestamp so retrying after a crash at any step reproduces the exact same
+commit ID and creates at most one reference (leaving at most unreferenced Git
+objects before completion). A refusal includes the intent ID for an unchanged
+retry. Changed arguments require a new intent. Changed staging files,
+destination files, parent identities, or externally moved export refs require
 inspection and are never silently adopted.

@@ -16,7 +16,7 @@ def test_export_upgrade_preserves_existing_release_rows(tmp_path: Path) -> None:
     _legacy_repository(database, through_version=33)
     with closing(connect_control(database)) as connection:
         assert current_schema_version(connection) == 33
-        assert apply_migrations(connection) == 34
+        assert apply_migrations(connection) >= 34
         assert (
             connection.execute(
                 "SELECT display_name FROM repositories "
