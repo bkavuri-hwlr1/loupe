@@ -1390,8 +1390,16 @@ source upgraded in place and kept working (D6).
 
 [ADR 0011](adr/0011-claim-free-start-for-new-checkouts.md) accepts claim-free
 first registration for new checkouts (2026-11-18). It references C24's measured
-handoff costs. Implementation is planned as G6–G8; the default changes only
-after G8's rollout evidence is approved.
+handoff costs. G6 implements durable per-physical-key registration provenance
+(account-wide `provenance/<key>.json` and control migration 35's
+`checkout_registration_provenance` plus `checkout_regimes.regime_origin`), the
+read-only account-wide legacy inventory (with SQLite-authorizer-guarded peer
+registration lookups and published participating-profile snapshots, never
+reading conversations), fail-closed six-case classification (`old`, `missing`,
+`moved`, `pruned`, `new`, `ambiguous`), provenance preservation across
+`authority prune`, and the v3 first-registration marker parser without writing
+v3 markers yet. Regime selection (G7) and rollout evidence/default activation
+(G8) remain next.
 
 The [Wave 13 retrieval protocol](experiments/semantic-retrieval-f6-protocol.md)
 and lexical draw are frozen ahead of F6's embedding run. The product found

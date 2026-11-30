@@ -9,7 +9,7 @@ import shlex
 import sqlite3
 import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -918,8 +918,10 @@ class CutoverManager:
                     now = self.store._now(None)
                     identity = intent_id or "cutover_" + secrets.token_hex(16)
                     connection.execute(
-                        "INSERT INTO checkout_regimes VALUES (?,?,'transition',1,?,"
-                        "?,?)",
+                        "INSERT INTO checkout_regimes("
+                        "physical_key,canonical_path,regime,generation,intent_id,"
+                        "checkpoint,updated_at,regime_origin,first_registration_id"
+                        ") VALUES (?,?,'transition',1,?,?,?,'cutover',NULL)",
                         (plan["physical_key"], plan["path"], identity, checkpoint, now),
                     )
                     for mapping in plan["mappings"]:
@@ -1636,6 +1638,7 @@ class CutoverManager:
 
     def status(self, path: Path | str) -> dict[str, Any]:
         result = self.inventory(path)
+        observed = self.authority.regime(Path(result["path"]))
         with self.store.connection() as connection:
             row = connection.execute(
                 (
@@ -1644,9 +1647,38 @@ class CutoverManager:
                 ),
                 (result["physical_key"],),
             ).fetchone()
+            recorded_regime = connection.execute(
+                "SELECT regime_origin,first_registration_id FROM checkout_regimes "
+                "WHERE physical_key=?",
+                (result["physical_key"],),
+            ).fetchone()
+        origin = observed.get("regime_origin")
+        if origin is None:
+            if recorded_regime is not None:
+                origin = str(recorded_regime["regime_origin"])
+            elif result["regime"] in {"transition", "workspace"}:
+                origin = "cutover"
+            else:
+                origin = "legacy"
+        first_reg_id = observed.get("first_registration_id")
+        if first_reg_id is None and recorded_regime is not None:
+            first_reg_id = recorded_regime["first_registration_id"]
+        result["regime_origin"] = origin
+        result["first_registration_id"] = first_reg_id
         result["current_intent"] = dict(row) if row else None
         result["intent_id"] = row["intent_id"] if row else None
         if row:
             result["current_checkpoint"] = result["checkpoint"]
             result["checkpoint"] = row["checkpoint"]
         return result
+
+    def classify(
+        self,
+        path: Path | str,
+        *,
+        profile_roots: Sequence[Path] | None = None,
+    ) -> dict[str, Any]:
+        """Read-only checkout registration classification without changing regime."""
+        return self.authority.classify_checkout(
+            path, profile_roots=profile_roots
+        ).to_dict()

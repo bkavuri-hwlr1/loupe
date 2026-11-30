@@ -8,8 +8,10 @@ legacy claim-backed execution regime and all task refs. The explicit,
 irreversible [workspace cutover](workspace-cutover.md) advances a reviewed
 checkout through `legacy → transition → workspace`; it is never automatic.
 
-[ADR 0011](adr/0011-claim-free-start-for-new-checkouts.md) (accepted, not yet
-implemented) describes first registration for new checkouts.
+[ADR 0011](adr/0011-claim-free-start-for-new-checkouts.md) (accepted) describes
+first registration for new checkouts. Package G6 adds durable registration
+provenance, the account-wide legacy inventory, six-case classification and the
+v3 marker parser; regime selection and v3 marker writes remain deferred to G7.
 
 ## Inspect or observe from another profile
 
@@ -159,11 +161,16 @@ loupe workspace authority prune --include-other-profiles
 until `--apply`; it removes only an unlocked, valid clean record whose recorded
 checkout path is gone or now identifies a different physical checkout. This
 profile's database bindings always preserve a record, including a missing
-checkout. Transition/workspace markers are permanent regime tombstones and are
-never pruned, even with `--include-unrecorded`: moving a checkout must not restore
-legacy authority for a new profile. Dirty/attention markers, corrupt storage, unknown contents and uncertain
-identity remain for diagnosis. No command clears a live ownership lock or repairs
-a journal. The diagnostic path does not select the ownership key or adopt history.
+checkout. Transition/workspace markers (v2 cutover and v3 first-registration
+markers) are permanent regime tombstones and are never pruned, even with
+`--include-unrecorded`: moving a checkout must not restore legacy authority for
+a new profile. Before retiring an eligible legacy record, `prune --apply`
+records or updates its durable provenance record under `provenance/<key>.json`
+with `marker_pruned: true`, so a later move or profile switch can never mistake
+a pruned physical checkout for a new one. Dirty/attention markers, corrupt
+storage, unknown contents and uncertain identity remain for diagnosis. No
+command clears a live ownership lock or repairs a journal. The diagnostic path
+does not select the ownership key or adopt history.
 
 A profile sees only its own database bindings. A record last owned by another
 profile or installation is therefore preserved as `other_profile` unless you add
@@ -194,3 +201,38 @@ The daemon advertises `workspace.authority.maintenance.v1` for status/prune and
 `workspace.cutover.recovery.v1` for the explicit forward-only recovery flow.
 Clients can inspect `system.ping` capabilities before offering these commands;
 capability discovery does not bypass physical ownership or journal validation.
+
+## Registration provenance and legacy inventory (G6)
+
+To establish whether a physical checkout has ever been registered under an OS
+account without inspecting other profiles' private conversations:
+
+- **Durable provenance.** Each acquired, transitioned or pruned physical key
+  retains a checksummed, owner-only record at
+  `<authority-root>/provenance/<physical-key>.json` and a monotonic local row in
+  `checkout_registration_provenance` (control migration 35). Provenance tracks
+  whether the key was ever registered, its monotonic regime and origin
+  (`legacy`, `cutover` or `first_registration`), recorded paths and whether a
+  legacy marker was retired by `authority prune`. It survives idle release,
+  daemon restart, profile handoff, path renames and `authority prune`.
+- **Account-wide legacy inventory.** Read-only inventory collection merges
+  durable provenance, live markers, published participating-profile snapshots
+  (`<authority-root>/inventory/profiles/<database-instance-id>.json`), this
+  profile's registration tables, and strictly read-only peer profile scans gated
+  by a SQLite authorizer that permits only registration and authority metadata
+  tables (never sessions, tasks, events or checkpoints). Registrations whose
+  paths no longer resolve without a physical-key binding are retained as
+  unresolved registrations.
+- **Fail-closed six-case classification.** Read-only classification
+  distinguishes `old`, `missing`, `moved`, `pruned`, `new` and `ambiguous`
+  checkouts without mutating authority state or choosing a regime. Any
+  unresolved registration, unreadable/unsafe peer profile, corrupt provenance or
+  inventory file, broken database binding or identity conflict fails closed as
+  `ambiguous` (never `new`).
+- **Version-3 first-registration marker format.** Version 3 defines a
+  checksummed workspace marker with `regime_origin = "first_registration"`,
+  `execution_contract = "workspace_v1"`, a `first_registration_id` and decision
+  metadata, omitting cutover's `regime_intent_id` and `regime_checkpoint`.
+  Pre-G6 (`0.1.0a4`/`0.1.0a5`) readers refuse unknown versions, so G6 parses and
+  protects v3 markers as permanent tombstones while refusing all v3 writes until
+  G7.

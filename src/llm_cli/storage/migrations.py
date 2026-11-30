@@ -1668,6 +1668,177 @@ ON export_intents_v2
 BEGIN SELECT RAISE(ABORT,'source export request is immutable'); END;
 """,
     ),
+    Migration(
+        35,
+        "checkout_registration_provenance",
+        """
+ALTER TABLE checkout_regimes ADD COLUMN regime_origin TEXT NOT NULL
+    DEFAULT 'legacy' CHECK(regime_origin IN ('legacy','cutover','first_registration'));
+ALTER TABLE checkout_regimes ADD COLUMN first_registration_id TEXT;
+UPDATE checkout_regimes SET regime_origin='cutover'
+    WHERE regime IN ('transition','workspace');
+CREATE TRIGGER checkout_regime_origin_valid BEFORE INSERT ON checkout_regimes
+WHEN (NEW.regime_origin='first_registration' AND (
+        NEW.regime<>'workspace' OR NEW.generation<=0
+        OR NEW.first_registration_id IS NULL
+        OR length(NEW.first_registration_id)=0
+        OR NEW.intent_id IS NOT NULL))
+    OR (NEW.regime_origin='cutover' AND (
+        NEW.regime NOT IN ('transition','workspace') OR NEW.generation<=0
+        OR NEW.first_registration_id IS NOT NULL))
+    OR (NEW.regime_origin='legacy' AND (
+        NEW.regime<>'legacy' OR NEW.generation<>0
+        OR NEW.first_registration_id IS NOT NULL))
+BEGIN SELECT RAISE(ABORT,'checkout regime origin does not match regime'); END;
+CREATE TRIGGER checkout_regime_origin_monotonic BEFORE UPDATE ON checkout_regimes
+WHEN (OLD.regime_origin='cutover' AND NEW.regime_origin<>'cutover')
+    OR (OLD.regime_origin='first_registration'
+        AND NEW.regime_origin<>'first_registration')
+    OR (NEW.regime_origin='first_registration' AND (
+        NEW.regime<>'workspace' OR NEW.generation<=0
+        OR NEW.first_registration_id IS NULL
+        OR length(NEW.first_registration_id)=0
+        OR NEW.intent_id IS NOT NULL))
+    OR (NEW.regime_origin='cutover' AND (
+        NEW.regime NOT IN ('transition','workspace') OR NEW.generation<=0
+        OR NEW.first_registration_id IS NOT NULL))
+    OR (NEW.regime_origin='legacy' AND (
+        NEW.regime<>'legacy' OR NEW.generation<>0
+        OR NEW.first_registration_id IS NOT NULL))
+BEGIN
+    SELECT RAISE(ABORT,'checkout regime origin cannot revert or contradict regime');
+END;
+CREATE TABLE checkout_registration_provenance (
+    physical_key TEXT PRIMARY KEY CHECK(length(physical_key)=64),
+    binding_json TEXT,
+    ever_registered INTEGER NOT NULL DEFAULT 1 CHECK(ever_registered=1),
+    regime TEXT NOT NULL CHECK(regime IN ('legacy','transition','workspace')),
+    regime_origin TEXT NOT NULL
+        CHECK(regime_origin IN ('legacy','cutover','first_registration')),
+    regime_generation INTEGER NOT NULL DEFAULT 0 CHECK(regime_generation>=0),
+    marker_version INTEGER
+        CHECK(marker_version IS NULL OR marker_version IN (1,2,3)),
+    first_registration_id TEXT,
+    cutover_intent_id TEXT,
+    last_known_path TEXT,
+    known_paths_json TEXT NOT NULL DEFAULT '[]',
+    first_seen_at INTEGER NOT NULL CHECK(first_seen_at>=0),
+    last_seen_at INTEGER NOT NULL CHECK(last_seen_at>=0),
+    CHECK(last_seen_at >= first_seen_at),
+    CHECK(
+        (regime_origin='first_registration'
+            AND regime='workspace'
+            AND regime_generation>0
+            AND (marker_version IS NULL OR marker_version=3)
+            AND first_registration_id IS NOT NULL
+            AND length(first_registration_id)>0
+            AND cutover_intent_id IS NULL)
+        OR
+        (regime_origin='cutover'
+            AND regime IN ('transition','workspace')
+            AND regime_generation>0
+            AND (marker_version IS NULL OR marker_version=2)
+            AND first_registration_id IS NULL)
+        OR
+        (regime_origin='legacy'
+            AND regime='legacy'
+            AND regime_generation=0
+            AND (marker_version IS NULL OR marker_version=1)
+            AND first_registration_id IS NULL
+            AND cutover_intent_id IS NULL)
+    )
+);
+CREATE TRIGGER checkout_registration_provenance_monotonic
+BEFORE UPDATE ON checkout_registration_provenance
+WHEN NEW.regime_generation < OLD.regime_generation
+    OR CASE NEW.regime WHEN 'legacy' THEN 0 WHEN 'transition' THEN 1 ELSE 2 END <
+       CASE OLD.regime WHEN 'legacy' THEN 0 WHEN 'transition' THEN 1 ELSE 2 END
+    OR (OLD.regime_origin='cutover' AND NEW.regime_origin<>'cutover')
+    OR (OLD.regime_origin='first_registration'
+        AND NEW.regime_origin<>'first_registration')
+    OR NEW.first_seen_at > OLD.first_seen_at
+BEGIN SELECT RAISE(ABORT,'checkout registration provenance cannot move backwards'); END;
+CREATE TRIGGER checkout_registration_provenance_retained
+BEFORE DELETE ON checkout_registration_provenance
+BEGIN SELECT RAISE(ABORT,'checkout registration provenance must be retained'); END;
+INSERT OR IGNORE INTO checkout_registration_provenance (
+    physical_key,binding_json,ever_registered,regime,regime_origin,
+    regime_generation,marker_version,first_registration_id,cutover_intent_id,
+    last_known_path,known_paths_json,first_seen_at,last_seen_at
+)
+SELECT
+    a.physical_key,
+    a.binding_json,
+    1,
+    COALESCE(r.regime,'legacy'),
+    CASE
+        WHEN r.regime IN ('transition','workspace') THEN 'cutover'
+        ELSE 'legacy'
+    END,
+    CASE
+        WHEN r.regime IN ('transition','workspace')
+            THEN MAX(COALESCE(r.generation,1),1)
+        ELSE 0
+    END,
+    CASE
+        WHEN r.regime IN ('transition','workspace') THEN 2
+        WHEN a.marker_generation>0 THEN 1
+        ELSE NULL
+    END,
+    NULL,
+    CASE
+        WHEN r.regime IN ('transition','workspace') THEN r.intent_id
+        ELSE NULL
+    END,
+    COALESCE(c.canonical_path,r.canonical_path),
+    CASE
+        WHEN COALESCE(c.canonical_path,r.canonical_path) IS NOT NULL
+            THEN json_array(COALESCE(c.canonical_path,r.canonical_path))
+        ELSE '[]'
+    END,
+    MAX(0,COALESCE(c.created_at,r.updated_at,0)),
+    MAX(
+        0,
+        COALESCE(c.created_at,r.updated_at,0),
+        COALESCE(r.updated_at,c.updated_at,c.created_at,0)
+    )
+FROM authority_checkouts a
+LEFT JOIN checkouts c ON c.checkout_id=a.checkout_id
+LEFT JOIN checkout_regimes r ON r.physical_key=a.physical_key
+WHERE length(a.physical_key)=64;
+INSERT OR IGNORE INTO checkout_registration_provenance (
+    physical_key,binding_json,ever_registered,regime,regime_origin,
+    regime_generation,marker_version,first_registration_id,cutover_intent_id,
+    last_known_path,known_paths_json,first_seen_at,last_seen_at
+)
+SELECT
+    r.physical_key,
+    NULL,
+    1,
+    r.regime,
+    r.regime_origin,
+    CASE
+        WHEN r.regime IN ('transition','workspace')
+            THEN MAX(COALESCE(r.generation,1),1)
+        ELSE 0
+    END,
+    CASE
+        WHEN r.regime IN ('transition','workspace') THEN 2
+        ELSE NULL
+    END,
+    NULL,
+    CASE
+        WHEN r.regime IN ('transition','workspace') THEN r.intent_id
+        ELSE NULL
+    END,
+    r.canonical_path,
+    json_array(r.canonical_path),
+    MAX(0,r.updated_at),
+    MAX(0,r.updated_at)
+FROM checkout_regimes r
+WHERE length(r.physical_key)=64;
+""",
+    ),
 )
 
 

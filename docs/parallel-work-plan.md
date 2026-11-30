@@ -2706,6 +2706,22 @@ tests.
 - `authority prune` keeps the provenance record.
 - No code path writes the new marker format yet.
 
+**Implemented (G6).** Control migration 35 adds monotonic
+`checkout_registration_provenance` (backfilled from existing bindings/regimes)
+and `checkout_regimes.regime_origin` / `first_registration_id`. Account-wide
+checksummed provenance records under `provenance/<key>.json` survive idle
+release, restart, profile handoff, path renames and `authority prune` (which
+persists `marker_pruned: true` before retiring eligible legacy records and
+treats v2 and v3 markers as permanent `regime_tombstone` entries). Read-only
+`legacy_inventory()` and `publish_inventory()` collect known physical keys and
+unresolved registrations across participating and discovered profiles using a
+strict SQLite table authorizer so peer private conversations are never read.
+`classify_checkout()` distinguishes `old`, `missing`, `moved`, `pruned`, `new`
+and `ambiguous` and fails closed whenever prior use cannot be ruled out. The v3
+first-registration marker schema (`regime_origin = "first_registration"`,
+without cutover intent/checkpoint fields) is defined and parsed while all
+production write paths remain strictly v1/v2 until G7.
+
 ### G7. Claim-free first registration
 
 *After G6. Changes `daemon/service.py` and `cli/app.py`; run it alone on
