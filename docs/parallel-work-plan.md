@@ -81,8 +81,9 @@ plan is fully implemented, so this wave draws on three other sources:
 C23 is implemented end to end (PR #103 merged the private-index exact-base tree
 builder; the follow-up completes deterministic commit/ref creation, control
 migration 35, `--format commit` / `--branch` / `--onto` / `--message`, and
-docs). F6 (#105) froze its protocol and lexical draw; the embedding run
-remains. E2 has not run. D6 shipped 0.1.0a5 (#108).
+docs). F6 (#105, #109) completed its frozen local embedding comparison and
+recorded a conclusive **no-go** for F4. E2 has not run. D6 shipped 0.1.0a5
+(#108).
 
 **Wave 13, all at once:** C24, C23, F6, E4, G5 and E2. No two of them share
 a hot file. Start C24 first if sessions are limited: it repairs behavior that
@@ -104,8 +105,8 @@ a hot file. Start C24 first if sessions are limited: it repairs behavior that
 yourself. Agents never handle keys. F6 uses a local model and sends no
 repository content anywhere.
 
-**After the wave.** F4 runs only if F6 records a go. It changes the `search`
-command in `cli/app.py`, so it starts after C23 merges.
+**After the wave.** F6 recorded a **no-go**, so F4 (and `sqlite-vec` and task
+memory) stay closed unless the user explicitly asks for semantic search.
 
 **Starting a package.** Create its worktree as described above, for example
 `git worktree add -b wave13-c24 ../loupe-c24 origin/main`, and give the
@@ -2239,20 +2240,26 @@ the older pilot and bounded-attempt records remain unchanged.
 
 ### F4. Embeddings with exact scoring
 
-**Gate: inconclusive under F5 (October 30, 2026).** The fixed local-model
-comparison's net hybrid Recall@10 gain was 3.33 points per repository and in
-the macro mean: Loupe gained three answers and lost two; Django gained one and
-lost none. At Recall@5, Loupe gained four and lost five (net −3.33 points),
-while Django gained two and lost none (net +6.67 points). The paired bootstrap
-95% interval was [−5.00, +11.67] points. Lexical search answered 55 of 60
-questions at Recall@10, leaving at most 8.33 macro points of gain against the 10-point
-threshold; the model's 256-token window truncated 95.95% of Loupe chunks.
-A conclusive rerun needs a separately fixed set of questions lexical search
-misses, with enough headroom to meet the unchanged thresholds, and a model
-with a longer input window or smaller chunks. See the
-[complete F5 result](experiments/semantic-retrieval-f5-2026-10-30.md). Run F4 only
-if a conclusive comparison recommends it, or the user asks for semantic search.
-F6 (Wave 13) is that comparison.
+**Gate: no-go under F6 (November 29, 2026).** F6 completed a valid, conclusive
+rerun under the frozen protocol committed at `c6070f5` (before any embedding
+rank was computed), with 40.00% lexical Recall@10 headroom on Loupe (18/30),
+46.67% on Django (16/30), and 0.00% chunk and query truncation across 11,486
+WordPiece windows (224 content tokens, stride 192) and 60 questions. Macro
+hybrid Recall@10 rose +13.33 points over lexical (70.00% vs 56.67%; paired
+stratified 95% bootstrap CI [+3.33, +23.33] points), and Recall@5 rose +16.67
+points on Loupe (53.33% vs 36.67%; 5 gained, 0 lost) and +23.33 points on
+Django (60.00% vs 36.67%; 8 gained, 1 lost). However, Loupe hybrid Recall@10
+gained only +3.33 points (63.33% vs 60.00%; 2 gained, 1 lost) against the
+predeclared +5.00-point per-repository floor, while Django gained +23.33 points
+(76.67% vs 53.33%; 8 gained, 1 lost). Semantic-only Recall@10 reached 76.67% on
+Loupe and 83.33% on Django (80.00% macro), but equal-weight RRF (`k = 60`) over
+20-file lists displaced single-arm hits on Loupe's 139-file corpus. An
+independent recalculation from per-query ranks matched with zero mismatches.
+See the [complete F6 result](experiments/semantic-retrieval-f6-2026-11-29.md)
+(superseding the earlier inconclusive
+[F5 result](experiments/semantic-retrieval-f5-2026-10-30.md)). F4,
+`sqlite-vec` and task memory stay closed unless the user explicitly asks for
+semantic search.
 
 **Scope.**
 
@@ -2380,6 +2387,31 @@ files (new), F4's gate in this plan, `docs/implementation-status.md`.
   each cutoff, the bootstrap interval and local costs.
 - F4's gate states go, no-go or inconclusive with those numbers, and an
   independent recalculation matches.
+
+**Completed (Wave 13, November 29, 2026): F4's gate is no-go under F6.** The
+[protocol](experiments/semantic-retrieval-f6-protocol.md),
+[manifest](../scripts/semantic_retrieval_f6.toml) and
+[frozen lexical draw](experiments/semantic-retrieval-f6-lexical-2026-11-17.json)
+were committed at `c6070f59419362fb56e8725376fed5ec24492ed5` (PR #105) before
+any embedding ranks were computed. The live lexical preflight reproduced the
+frozen report exactly before model loading, leaving 40.00% Recall@10 headroom
+on Loupe (18/30) and 46.67% on Django (16/30). Direct WordPiece token windowing
+(224 content tokens, stride 192, `[CLS]`/`[SEP]` boundaries, batch size 32 on
+one local CPU thread) produced 3,651 Loupe windows and 7,835 Django windows
+with 0.00% chunk truncation and 0.00% query truncation. Hybrid retrieval met
+four of the five gate conditions — 30 queries per repo, +13.33 macro Recall@10
+points (70.00% vs 56.67%), no Recall@5 regression (+16.67 Loupe, +23.33 Django)
+and paired stratified 95% bootstrap CI [+3.33, +23.33] points — but missed the
++5.00-point per-repository Recall@10 threshold on Loupe (+3.33 points: 2
+gained, 1 lost; Django was +23.33 points: 8 gained, 1 lost). Semantic-only
+Recall@10 reached 76.67% on Loupe and 83.33% on Django (80.00% macro). Total
+single-thread run time was 157.093 s elapsed / 148.968 s CPU (5.35 MiB Loupe
+and 11.48 MiB Django vectors), with zero hosted requests or API tokens. An
+independent stdlib recalculation matched every score, RRF list, churn count,
+bootstrap bound and decision with zero mismatches. See the
+[dated report](experiments/semantic-retrieval-f6-2026-11-29.md) and
+[unmodified result](experiments/semantic-retrieval-f6-2026-11-29.json). No
+product code, defaults, dependency files or F5 records changed.
 
 ## Lane G — authority across profiles
 
@@ -2802,8 +2834,8 @@ default, `docs/implementation-status.md`.
 Wave 13 takes commit and branch exports (C23) from the earlier list. These
 remain outside it:
 
-- **F4, the `sqlite-vec` accelerator and opt-in task memory.** F4 runs only
-  if F6 records a go; the other two follow F4.
+- **F4, the `sqlite-vec` accelerator and opt-in task memory.** Closed by F6's
+  **no-go** gate (November 29, 2026) until the user asks for semantic search.
 - **Pull requests as exports** (§16.6's later integration adapter), after
   C23. Pushing to a remote needs credentials that only the user provides.
 - **Importing a bundle.** C22 writes bundles; nothing reads one back.
