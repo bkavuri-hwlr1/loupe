@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from llm_cli.errors import ErrorCode, LlmCoordError
@@ -34,10 +34,87 @@ _INHERITED_ENV = (
 )
 
 
+_COMMIT_IDENTITY_ENV = frozenset(
+    {
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+        "GIT_COMMITTER_DATE",
+    }
+)
+_PASSIVE_IDENTITY_KEYS = frozenset(
+    {
+        "user.name",
+        "user.email",
+        "author.name",
+        "author.email",
+        "committer.name",
+        "committer.email",
+    }
+)
+
+
 def sanitized_git_environment() -> dict[str, str]:
     env = {key: os.environ[key] for key in _INHERITED_ENV if key in os.environ}
     env.update(_CONTROLLED_ENV)
     return env
+
+
+def read_git_identity_config(cwd: Path, key: str) -> str | None:
+    """Read one passive Git identity key from repository and user config.
+
+    Respects ``GIT_CONFIG_GLOBAL`` (and user config when unset) plus repository
+    and worktree config via ``git config --includes --null --get`` without
+    enabling hooks, filters, aliases, diff helpers, or system configuration.
+    """
+    if key not in _PASSIVE_IDENTITY_KEYS:
+        raise ValueError(f"unsupported passive Git identity config key: {key}")
+    env = sanitized_git_environment()
+    if "GIT_CONFIG_GLOBAL" in os.environ:
+        env["GIT_CONFIG_GLOBAL"] = os.environ["GIT_CONFIG_GLOBAL"]
+    else:
+        env.pop("GIT_CONFIG_GLOBAL", None)
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "--no-pager",
+                "--no-replace-objects",
+                "config",
+                "--includes",
+                "--null",
+                "--get",
+                key,
+            ],
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise LlmCoordError(
+            ErrorCode.REPOSITORY_UNSAFE,
+            "could not read repository Git identity configuration",
+        ) from exc
+    if result.returncode == 1:
+        return None
+    if result.returncode != 0:
+        raise LlmCoordError(
+            ErrorCode.REPOSITORY_UNSAFE,
+            "could not read repository Git identity configuration",
+        )
+    raw = result.stdout.removesuffix(b"\x00")
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise LlmCoordError(
+            ErrorCode.CONFIG_INVALID,
+            f"Git {key} is not valid UTF-8",
+        ) from exc
 
 
 def run_git(
@@ -49,6 +126,7 @@ def run_git(
     input_data: str | bytes | None = None,
     remaining: Callable[[], float] | None = None,
     private_index: Path | None = None,
+    extra_env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     prefix = [
         "git",
@@ -72,6 +150,10 @@ def run_git(
         f"core.attributesFile={os.devnull}",
     ]
     env = sanitized_git_environment()
+    if extra_env is not None:
+        if not set(extra_env) <= _COMMIT_IDENTITY_ENV:
+            raise ValueError("unsupported Git environment override")
+        env.update(extra_env)
     if private_index is not None:
         # Only caller-owned temporary indexes are explicitly passed here.
         env["GIT_INDEX_FILE"] = str(private_index.resolve())
@@ -110,6 +192,7 @@ def run_git(
             "init",
             "rev-parse",
             "show-ref",
+            "symbolic-ref",
             "check-ref-format",
             "check-ignore",
             "ls-files",
@@ -177,4 +260,4 @@ def run_git(
     return result
 
 
-__all__ = ["run_git", "sanitized_git_environment"]
+__all__ = ["read_git_identity_config", "run_git", "sanitized_git_environment"]

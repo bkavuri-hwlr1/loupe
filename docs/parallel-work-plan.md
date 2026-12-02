@@ -77,12 +77,13 @@ plan is fully implemented, so this wave draws on three other sources:
 | E2 | Live provider checks (*live*) | Reliability | S | your sign-in, by 2026-12-11 | — | 13 |
 | D6 | Release 0.1.0a5 | Operations | S | C24 merged | — | after C24 |
 
-**Status (2026-11-29).** C24 (#102), E4 (#104) and G5 (#106) are merged.
-C23 (#103) merged its first step only: a private-index tree builder with the
-exact-base, attribute and filter checks. The commit and ref, migration 35, the
-CLI option and the docs remain. F6 completed its frozen local embedding
-comparison and recorded a conclusive **no-go** for F4. E2 has not run. D6
-shipped 0.1.0a5.
+**Status (2026-11-30).** C24 (#102), E4 (#104) and G5 (#106) are merged.
+C23 is implemented end to end (PR #103 merged the private-index exact-base tree
+builder; the follow-up completes deterministic commit/ref creation, control
+migration 35, `--format commit` / `--branch` / `--onto` / `--message`, and
+docs). F6 (#105, #109) completed its frozen local embedding comparison and
+recorded a conclusive **no-go** for F4. E2 has not run. D6 shipped 0.1.0a5
+(#108).
 
 **Wave 13, all at once:** C24, C23, F6, E4, G5 and E2. No two of them share
 a hot file. Start C24 first if sessions are limited: it repairs behavior that
@@ -1674,6 +1675,19 @@ tests.
   export.
 - It works for a held proposal, a staged candidate and a published batch,
   from shared and from isolated sessions.
+
+**Implemented (Wave 13).** `loupe change export ID --format commit` creates one
+exact-base commit using a temporary private index (`build_export_tree`),
+optional `--branch NAME` (or an internal `refs/llm-coord/exports/` ref),
+`--onto REV` (defaulting to checkout `HEAD`), and `--message TEXT`. Control
+migration 35 (`commit_export_intents`) records immutable request metadata,
+parent/tree/commit OIDs, target ref, configured Git identity, and a fixed commit
+timestamp while leaving `export_intents_v2` untouched and storing no source
+bytes. Ref creation uses hardened CAS-against-absent helpers in
+`git/integrate.py` and `git/environment.py` without hooks, commit signing, or
+mutations to `HEAD`, the index, the working tree, or existing refs. Open
+sessions (C11) and native watchers (C12) observe no outside Git operation or
+source change. See [source exports](isolated-workspaces.md#export-source-changes).
 
 ### C24. Checkouts above 20,000 source paths keep working
 

@@ -298,14 +298,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     change_commands = change.add_subparsers(dest="change_command", required=True)
     export_change = change_commands.add_parser(
-        "export", help="write a portable patch or content-addressed source bundle"
+        "export",
+        help="export a portable patch, source bundle, or Git commit",
     )
     export_change.add_argument("identifier", metavar="ID")
     export_change.add_argument("--kind", choices=("proposal", "candidate", "batch"))
-    export_change.add_argument("--format", choices=("patch", "bundle"), default="patch")
-    export_change.add_argument("--to", required=True, type=Path, dest="destination")
+    export_change.add_argument(
+        "--format", choices=("patch", "bundle", "commit"), default="patch"
+    )
+    export_change.add_argument("--to", type=Path, dest="destination")
     export_change.add_argument("--intent", dest="export_intent_id", metavar="ID")
     export_change.add_argument("--into-checkout", action="store_true")
+    export_change.add_argument(
+        "--branch",
+        metavar="NAME",
+        help="create a new local branch at the exported commit (--format commit)",
+    )
+    export_change.add_argument(
+        "--onto",
+        metavar="REV",
+        help="parent commit revision for the exported commit (default: checkout HEAD)",
+    )
+    export_change.add_argument(
+        "--message",
+        metavar="TEXT",
+        help="commit message for the exported commit (--format commit)",
+    )
 
     workspace = commands.add_parser(
         "workspace",
@@ -1026,14 +1044,6 @@ def dispatch(arguments: argparse.Namespace, client: DaemonClient) -> Any:
             return _watch(client, task_id, 0, arguments.as_json, arguments.plain)
         return result
     if command == "change":
-        destination = arguments.destination.expanduser()
-        try:
-            destination = destination.parent.resolve(strict=True) / destination.name
-        except OSError as exc:
-            raise LlmCoordError(
-                ErrorCode.CONFIG_INVALID,
-                "source export destination parent must already exist",
-            ) from exc
         intent_id = (
             arguments.export_intent_id
             if arguments.export_intent_id is not None
@@ -1043,17 +1053,79 @@ def dispatch(arguments: argparse.Namespace, client: DaemonClient) -> Any:
             raise LlmCoordError(
                 ErrorCode.CONFIG_INVALID, "export intent ID needs 1 to 128 characters"
             )
+        if arguments.format == "commit":
+            if arguments.destination is not None:
+                raise LlmCoordError(
+                    ErrorCode.CONFIG_INVALID,
+                    "--to is only valid with --format patch or bundle",
+                )
+            if arguments.into_checkout:
+                raise LlmCoordError(
+                    ErrorCode.CONFIG_INVALID,
+                    "--into-checkout is only valid with --format patch or bundle",
+                )
+            if arguments.branch is not None and (
+                not arguments.branch.strip() or arguments.branch.startswith("-")
+            ):
+                raise LlmCoordError(
+                    ErrorCode.CONFIG_INVALID,
+                    "--branch must be a valid Git branch name",
+                )
+            if arguments.onto is not None and (
+                not arguments.onto.strip() or arguments.onto.startswith("-")
+            ):
+                raise LlmCoordError(
+                    ErrorCode.CONFIG_INVALID,
+                    "--onto must be a valid Git revision",
+                )
+            if arguments.message is not None and not arguments.message.strip():
+                raise LlmCoordError(
+                    ErrorCode.CONFIG_INVALID,
+                    "--message must not be empty",
+                )
+            export_params: dict[str, Any] = {
+                "identifier": arguments.identifier,
+                "kind": arguments.kind,
+                "format": "commit",
+                "export_intent_id": intent_id,
+                "branch": arguments.branch,
+                "onto": arguments.onto,
+                "message": arguments.message,
+            }
+        else:
+            if any(
+                value is not None
+                for value in (arguments.branch, arguments.onto, arguments.message)
+            ):
+                raise LlmCoordError(
+                    ErrorCode.CONFIG_INVALID,
+                    "--branch, --onto, and --message require --format commit",
+                )
+            if arguments.destination is None:
+                raise LlmCoordError(
+                    ErrorCode.CONFIG_INVALID,
+                    "--to is required with --format patch or bundle",
+                )
+            destination = arguments.destination.expanduser()
+            try:
+                destination = destination.parent.resolve(strict=True) / destination.name
+            except OSError as exc:
+                raise LlmCoordError(
+                    ErrorCode.CONFIG_INVALID,
+                    "source export destination parent must already exist",
+                ) from exc
+            export_params = {
+                "identifier": arguments.identifier,
+                "kind": arguments.kind,
+                "format": arguments.format,
+                "destination": str(destination),
+                "export_intent_id": intent_id,
+                "into_checkout": arguments.into_checkout,
+            }
         try:
             return _patient(client, 120).call(
                 "change.export",
-                {
-                    "identifier": arguments.identifier,
-                    "kind": arguments.kind,
-                    "format": arguments.format,
-                    "destination": str(destination),
-                    "export_intent_id": intent_id,
-                    "into_checkout": arguments.into_checkout,
-                },
+                export_params,
                 idempotency_key=intent_id,
             )
         except LlmCoordError as exc:

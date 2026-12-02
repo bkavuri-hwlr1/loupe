@@ -98,16 +98,26 @@ the remaining planned capabilities are listed below.
   protocol change is needed. See
   [the CLI flow](isolated-workspaces.md#switch-from-scripts-or-another-terminal).
 
-- Source change exports (Wave 12 C22): `loupe change export ID --to DEST`
-  exports held task proposals, staged candidates and published batches as Git
-  binary patches or self-contained content-addressed JSON bundles. Exact source
-  identities and runtime exclusions remain attached to the original work.
-  Migration 34 stores profile-local metadata-only durable intents, with private
-  staging,
-  no-overwrite publication and identity-checked retry after a crash. Existing
-  checkout destinations require explicit `--into-checkout`; runtime files and
-  screened source never enter artifacts. No Git commit, reference or pull request
-  is created. See [source exports](isolated-workspaces.md#export-source-changes).
+- Source change exports (Wave 12 C22, Wave 13 C23): `loupe change export ID`
+  exports held task proposals, staged candidates and published batches from
+  shared and isolated sessions as Git binary patches (`--format patch`),
+  self-contained content-addressed JSON bundles (`--format bundle`), or
+  exact-base Git commits (`--format commit`, with optional `--branch NAME`,
+  `--onto REV`, and `--message TEXT`). Exact source identities and runtime
+  exclusions remain attached to the original work; runtime files and screened
+  source never enter artifacts, Git objects, SQLite, or logs. Migration 34
+  stores durable metadata-only file-export intents with private staging,
+  no-overwrite publication, and identity-checked retry (`--into-checkout`
+  required for checkout destinations). Migration 35 adds durable commit-export
+  intents (`commit_export_intents`) that build trees in a private index without
+  three-way merge or content conversions, fix commit timestamps and Git
+  identities for deterministic crash replay, create refs via compare-and-swap
+  against absent (`refs/heads/NAME` or `refs/llm-coord/exports/`), never run
+  hooks or commit signing, never touch `HEAD`, the checkout index, the working
+  tree, existing refs, or remotes, and trigger no outside Git operation or
+  watcher source change on open sessions. Pushing, pull requests, bundle import,
+  and multi-commit series remain deferred. See
+  [source exports](isolated-workspaces.md#export-source-changes).
 
 - Managed background processes (Wave 10 C14): isolated agents can start,
   inspect screened bounded output, and stop long-lived process groups. Shared
@@ -1377,11 +1387,11 @@ release tags (E4).
 
 Wave 13 is in progress; see [`parallel-work-plan.md`](parallel-work-plan.md#at-a-glance-wave-13).
 C24 (checkouts above 20,000 source paths keep working), E4 (the in-place
-upgrade check in CI) and G5 (the claim-free start design) are merged. C23
-merged its first step, building an exact-base Git tree for an export; commit
-and branch exports are not yet available from the CLI. F6 completed its frozen
-local embedding comparison and recorded a conclusive **no-go** for F4. E2's
-live run still waits for provider sign-ins.
+upgrade check in CI), and G5 (the claim-free start design) are merged, and C23
+(exact-base commit and branch exports with control migration 35 and
+`--format commit`) is implemented. F6 completed its frozen local embedding
+comparison and recorded a conclusive **no-go** for F4. E2's live run still
+waits for provider sign-ins.
 
 0.1.0a5 shipped C24's large-checkout handoff fix and E4's CI upgrade check to
 Homebrew on November 30, 2026; see its
