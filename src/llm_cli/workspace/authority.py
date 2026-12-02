@@ -219,6 +219,24 @@ def _admin_text(directory: int, name: str) -> str:
         os.close(fd)
 
 
+_StatSignature = tuple[int, int, int, int, int, int]
+
+
+def _entry_signature(directory: int, name: str) -> _StatSignature | None:
+    try:
+        status = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except OSError:
+        return None
+    return (
+        stat.S_IFMT(status.st_mode),
+        status.st_dev,
+        status.st_ino,
+        status.st_size,
+        status.st_mtime_ns,
+        status.st_ctime_ns,
+    )
+
+
 @dataclass
 class PhysicalCheckout:
     root: Path
@@ -228,6 +246,8 @@ class PhysicalCheckout:
     key: str
     store_key: str
     descriptors: tuple[int, int, int]
+    head_stat: _StatSignature | None = None
+    config_stat: tuple[_StatSignature | None, _StatSignature | None] | None = None
 
     @classmethod
     def inspect(cls, supplied: Path) -> PhysicalCheckout:
@@ -289,6 +309,13 @@ class PhysicalCheckout:
             store_key = hashlib.sha256(
                 encode({"version": 1, "common": binding["common"]})
             ).hexdigest()
+            head_stat = _entry_signature(descriptors[1], "HEAD")
+            config_stat = (
+                _entry_signature(descriptors[2], "config"),
+                _entry_signature(descriptors[1], "config.worktree")
+                if admin != common
+                else None,
+            )
             result = cls(
                 root,
                 admin,
@@ -297,6 +324,8 @@ class PhysicalCheckout:
                 key,
                 store_key,
                 (descriptors[0], descriptors[1], descriptors[2]),
+                head_stat,
+                config_stat,
             )
             result.validate()
             return result
@@ -365,6 +394,44 @@ class PhysicalCheckout:
                 "physical checkout identity changed; explicit re-registration is "
                 "required",
             ) from exc
+
+    def can_reuse_without_git(self, supplied: Path) -> bool:
+        """Return True when an already-verified checkout needs no git rev-parse."""
+        if self.head_stat is None or self.config_stat is None:
+            return False
+        try:
+            if supplied.resolve(strict=True) != self.root:
+                return False
+            self.validate()
+            uid = os.geteuid()
+            for descriptor in self.descriptors:
+                status = os.fstat(descriptor)
+                if status.st_uid != uid or not stat.S_ISDIR(status.st_mode):
+                    return False
+            if any(
+                _filesystem(directory) not in SUPPORTED_FILESYSTEMS
+                for directory in (self.root, self.admin, self.common)
+            ):
+                return False
+            if not stat.S_ISREG(self.head_stat[0]) or (
+                _entry_signature(self.descriptors[1], "HEAD") != self.head_stat
+            ):
+                return False
+            for subdir in ("objects", "refs"):
+                sub_status = os.stat(
+                    subdir, dir_fd=self.descriptors[2], follow_symlinks=False
+                )
+                if not stat.S_ISDIR(sub_status.st_mode):
+                    return False
+            current_config = (
+                _entry_signature(self.descriptors[2], "config"),
+                _entry_signature(self.descriptors[1], "config.worktree")
+                if self.admin != self.common
+                else None,
+            )
+            return current_config == self.config_stat
+        except (OSError, ValueError, LlmCoordError):
+            return False
 
     def close(self) -> None:
         for fd in self.descriptors:
@@ -795,8 +862,94 @@ class PhysicalAuthority:
                 raise recovery_error("managed mutation lost its kernel ownership")
             self._validate(owner)
 
+    def _verify_observed_regime(
+        self,
+        physical: PhysicalCheckout,
+        bindings: list[Any],
+        recorded: Any,
+        owned: _Owned | None,
+    ) -> dict[str, Any]:
+        if owned is not None:
+            owned.physical.validate()
+            held = os.fstat(owned.descriptor)
+            named = (self._directory(physical.key) / "ownership.lock").lstat()
+            marker = private_read(self._directory(physical.key) / "marker.json")
+            if (
+                marker != owned.marker
+                or (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino)
+                or named.st_uid != os.geteuid()
+                or named.st_mode & 0o077
+                or named.st_nlink != 1
+                or not stat.S_ISREG(named.st_mode)
+            ):
+                raise recovery_error("authority regime ownership changed")
+        else:
+            marker = private_read(self._directory(physical.key) / "marker.json")
+        if any(
+            row["physical_key"] != physical.key
+            or row["binding_json"] != encode(physical.binding).decode()
+            for row in bindings
+        ):
+            raise LlmCoordError(
+                ErrorCode.CHECKOUT_IDENTITY_CHANGED,
+                "registered physical checkout identity changed",
+            )
+        binding = bindings[0] if bindings else None
+        if marker is None and binding is not None:
+            raise recovery_error("authority marker is missing")
+        if marker is not None and (
+            not _supported_marker(marker)
+            or marker.get("physical_key") != physical.key
+            or marker.get("binding") != physical.binding
+            or type(marker.get("generation")) is not int
+            or marker.get("state") not in {"clean", "dirty", "attention"}
+            or (
+                binding is not None
+                and marker["generation"] < binding["marker_generation"]
+            )
+        ):
+            raise recovery_error("authority regime marker cannot be verified")
+        observed = {"physical_key": physical.key, **_marker_regime(marker)}
+        if (
+            recorded is not None
+            and _REGIME_RANKS[recorded["regime"]] > _REGIME_RANKS[observed["regime"]]
+        ):
+            # A durable cutover intent closes legacy admission before
+            # its marker advances. Until the marker catches up, every
+            # gate treats that pending conversion as transition.
+            observed["regime"] = "transition"
+        return observed
+
     def regime(self, root: Path) -> dict[str, Any]:
         """Observe the physical regime without creating ownership or a marker."""
+        reused_key: str | None = None
+        reused_root: str | None = None
+        with self._observation_lock:
+            for candidate in self._owned.values():
+                if candidate.physical.can_reuse_without_git(root):
+                    reused_key = candidate.physical.key
+                    reused_root = str(candidate.physical.root)
+                    break
+        if reused_key is not None and reused_root is not None:
+            with self.store.connection() as connection:
+                bindings = connection.execute(
+                    "SELECT a.* FROM authority_checkouts a "
+                    "LEFT JOIN checkouts c ON c.checkout_id=a.checkout_id "
+                    "WHERE a.physical_key=? OR c.canonical_path=?",
+                    (reused_key, reused_root),
+                ).fetchall()
+                recorded = connection.execute(
+                    "SELECT regime FROM checkout_regimes WHERE physical_key=?",
+                    (reused_key,),
+                ).fetchone()
+            with self._observation_lock:
+                owned = self._owned.get(reused_key)
+                if owned is not None:
+                    owned.physical.validate()
+                    if owned.physical.can_reuse_without_git(root):
+                        return self._verify_observed_regime(
+                            owned.physical, bindings, recorded, owned
+                        )
         physical = PhysicalCheckout.inspect(root)
         try:
             # Marker writes precede their SQL generation. Read SQL first so a
@@ -815,56 +968,12 @@ class PhysicalAuthority:
             with self._observation_lock:
                 physical.validate()
                 owned = self._owned.get(physical.key)
-                if owned is not None:
-                    owned.physical.validate()
-                    held = os.fstat(owned.descriptor)
-                    named = (self._directory(physical.key) / "ownership.lock").lstat()
-                    marker = private_read(self._directory(physical.key) / "marker.json")
-                    if (
-                        marker != owned.marker
-                        or (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino)
-                        or named.st_uid != os.geteuid()
-                        or named.st_mode & 0o077
-                        or named.st_nlink != 1
-                        or not stat.S_ISREG(named.st_mode)
-                    ):
-                        raise recovery_error("authority regime ownership changed")
-                else:
-                    marker = private_read(self._directory(physical.key) / "marker.json")
-                if any(
-                    row["physical_key"] != physical.key
-                    or row["binding_json"] != encode(physical.binding).decode()
-                    for row in bindings
-                ):
-                    raise LlmCoordError(
-                        ErrorCode.CHECKOUT_IDENTITY_CHANGED,
-                        "registered physical checkout identity changed",
-                    )
-                binding = bindings[0] if bindings else None
-                if marker is None and binding is not None:
-                    raise recovery_error("authority marker is missing")
-                if marker is not None and (
-                    not _supported_marker(marker)
-                    or marker.get("physical_key") != physical.key
-                    or marker.get("binding") != physical.binding
-                    or type(marker.get("generation")) is not int
-                    or marker.get("state") not in {"clean", "dirty", "attention"}
-                    or (
-                        binding is not None
-                        and marker["generation"] < binding["marker_generation"]
-                    )
-                ):
-                    raise recovery_error("authority regime marker cannot be verified")
-                observed = {"physical_key": physical.key, **_marker_regime(marker)}
-                if (
-                    recorded is not None
-                    and _REGIME_RANKS[recorded["regime"]]
-                    > _REGIME_RANKS[observed["regime"]]
-                ):
-                    # A durable cutover intent closes legacy admission before
-                    # its marker advances. Until the marker catches up, every
-                    # gate treats that pending conversion as transition.
-                    observed["regime"] = "transition"
+                observed = self._verify_observed_regime(
+                    physical, bindings, recorded, owned
+                )
+                if owned is not None and owned.physical.binding == physical.binding:
+                    owned.physical.head_stat = physical.head_stat
+                    owned.physical.config_stat = physical.config_stat
                 return observed
         finally:
             physical.close()
@@ -1012,33 +1121,55 @@ class PhysicalAuthority:
                 # Reinspect identity, binding and its final marker after it exits.
                 live.completed.wait()
 
+    def _pin_owned(
+        self, owner: _Owned, *, recovery: bool, activity: bool
+    ) -> OwnershipPin:
+        if owner.live_mutation is not None and _MUTATION.get() != owner.physical.key:
+            raise _LiveMutationPending(owner.live_mutation)
+        self._validate(owner)
+        if (
+            owner.marker["state"] != "clean"
+            and not recovery
+            and _MUTATION.get() != owner.physical.key
+        ):
+            raise recovery_error(
+                "checkout requires its owning journal recovery",
+                owner_profile=self.profile,
+                journal_locator=owner.marker.get("journal_id"),
+            )
+        owner.pins += 1
+        return OwnershipPin(self, owner, activity=activity)
+
     def _acquire(self, root: Path, *, recovery: bool, activity: bool) -> OwnershipPin:
         with self._lock:
+            reused = next(
+                (
+                    candidate
+                    for candidate in self._owned.values()
+                    if candidate.physical.can_reuse_without_git(root)
+                ),
+                None,
+            )
+            if reused is not None:
+                self._prepare_root()
+                self.installation.validate()
+                return self._pin_owned(reused, recovery=recovery, activity=activity)
             physical = PhysicalCheckout.inspect(root)
             try:
                 self._prepare_root()
                 instance = self.installation.validate()
                 prior = self._owned.get(physical.key)
                 if prior is not None:
+                    head_stat = physical.head_stat
+                    config_stat = physical.config_stat
+                    binding = physical.binding
                     physical.close()
-                    if (
-                        prior.live_mutation is not None
-                        and _MUTATION.get() != prior.physical.key
-                    ):
-                        raise _LiveMutationPending(prior.live_mutation)
-                    self._validate(prior)
-                    if (
-                        prior.marker["state"] != "clean"
-                        and not recovery
-                        and _MUTATION.get() != prior.physical.key
-                    ):
-                        raise recovery_error(
-                            "checkout requires its owning journal recovery",
-                            owner_profile=self.profile,
-                            journal_locator=prior.marker.get("journal_id"),
-                        )
-                    prior.pins += 1
-                    return OwnershipPin(self, prior, activity=activity)
+                    pin = self._pin_owned(prior, recovery=recovery, activity=activity)
+                    if prior.physical.binding == binding:
+                        with self._observation_lock:
+                            prior.physical.head_stat = head_stat
+                            prior.physical.config_stat = config_stat
+                    return pin
                 directory = self._directory(physical.key)
                 try:
                     # Serialize opening the inode with retirement. Once flock is

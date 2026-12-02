@@ -525,54 +525,74 @@ class ControlStore:
 
         if not canonical_path or not git_common_dir:
             raise ValueError("checkout paths must not be empty")
-        timestamp = self._now(now)
-        with self.connection() as connection, immediate_transaction(connection):
-            row = connection.execute(
+        with self.connection() as connection:
+            existing = connection.execute(
                 """
                 SELECT * FROM checkouts
                 WHERE repository_id = ? AND canonical_path = ?
                 """,
                 (repository.repository_id, canonical_path),
             ).fetchone()
-            if row is None:
-                checkout_id = new_identifier("checkout")
-                connection.execute(
-                    """
-                    INSERT INTO checkouts(
-                        checkout_id, repository_id, repo_key, canonical_path,
-                        git_common_dir, path_case_insensitive, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        checkout_id,
-                        repository.repository_id,
-                        repository.repo_key,
-                        canonical_path,
-                        git_common_dir,
-                        int(repository.path_case_insensitive),
-                        timestamp,
-                        timestamp,
-                    ),
-                )
-                connection.execute(
-                    """
-                    INSERT INTO checkout_heads(checkout_id, created_at, updated_at)
-                    VALUES (?, ?, ?)
-                    """,
-                    (checkout_id, timestamp, timestamp),
-                )
+            if existing is not None:
+                if (
+                    str(existing["repo_key"]) != repository.repo_key
+                    or str(existing["git_common_dir"]) != git_common_dir
+                ):
+                    raise ValueError(
+                        "the registered checkout no longer matches its "
+                        "repository identity"
+                    )
+                return self.checkout_from_row(existing)
+            timestamp = self._now(now)
+            with immediate_transaction(connection):
                 row = connection.execute(
-                    "SELECT * FROM checkouts WHERE checkout_id = ?", (checkout_id,)
+                    """
+                    SELECT * FROM checkouts
+                    WHERE repository_id = ? AND canonical_path = ?
+                    """,
+                    (repository.repository_id, canonical_path),
                 ).fetchone()
-                assert row is not None
-            elif (
-                str(row["repo_key"]) != repository.repo_key
-                or str(row["git_common_dir"]) != git_common_dir
-            ):
-                raise ValueError(
-                    "the registered checkout no longer matches its repository identity"
-                )
-            return self.checkout_from_row(row)
+                if row is None:
+                    checkout_id = new_identifier("checkout")
+                    connection.execute(
+                        """
+                        INSERT INTO checkouts(
+                            checkout_id, repository_id, repo_key, canonical_path,
+                            git_common_dir, path_case_insensitive,
+                            created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            checkout_id,
+                            repository.repository_id,
+                            repository.repo_key,
+                            canonical_path,
+                            git_common_dir,
+                            int(repository.path_case_insensitive),
+                            timestamp,
+                            timestamp,
+                        ),
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO checkout_heads(checkout_id, created_at, updated_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (checkout_id, timestamp, timestamp),
+                    )
+                    row = connection.execute(
+                        "SELECT * FROM checkouts WHERE checkout_id = ?", (checkout_id,)
+                    ).fetchone()
+                    assert row is not None
+                elif (
+                    str(row["repo_key"]) != repository.repo_key
+                    or str(row["git_common_dir"]) != git_common_dir
+                ):
+                    raise ValueError(
+                        "the registered checkout no longer matches its "
+                        "repository identity"
+                    )
+                return self.checkout_from_row(row)
 
     def get_checkout(self, checkout_id: str) -> CheckoutRecord | None:
         with self.connection() as connection:

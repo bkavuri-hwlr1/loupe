@@ -877,8 +877,18 @@ class DaemonService:
                 "graph.neighbors",
             }:
                 return await self._knowledge_request(request)
+            pre_pin_info: RepositoryInfo | None = None
+            if request.method == "task.run" and "path" in request.params:
+                # Overlap read-only pre-pin Git discovery across concurrent
+                # callers; registration, pinning, and post-pin discovery remain
+                # serialized under _authority_lock.
+                pre_pin_info = await asyncio.to_thread(
+                    inspect_repository,
+                    _path(request.params, "path"),
+                    profile_id=self.paths.profile_id,
+                )
             async with self._authority_lock:
-                return await self._dispatch(request)
+                return await self._dispatch(request, pre_pin_info=pre_pin_info)
         except LlmCoordError:
             raise
         except ScopeValidationError as exc:
@@ -938,7 +948,9 @@ class DaemonService:
             )
         return asdict(self.store.begin_new_attempt(task_id))
 
-    async def _dispatch(self, request: Request) -> Any:
+    async def _dispatch(
+        self, request: Request, *, pre_pin_info: RepositoryInfo | None = None
+    ) -> Any:
         method, params = request.method, request.params
         managed = {
             "session.open",
@@ -965,7 +977,9 @@ class DaemonService:
         if "path" in params:
             # Git discovers the selected worktree, never another remote clone.
             requested = _path(params, "path")
-            requested_checkout = await self._registered_checkout_for_path(requested)
+            requested_checkout = await self._registered_checkout_for_path(
+                requested, inspected=pre_pin_info
+            )
             # Observe before choosing the task's immutable legacy checkout;
             # the final selected root is pinned below before any mutation.
             requested_regime = (
@@ -974,12 +988,22 @@ class DaemonService:
                 else None
             )
             if requested_regime is not None and requested_regime["regime"] == "legacy":
-                legacy = await self._registered_repository_for_path(requested)
+                legacy = (
+                    self._registered_repository_for_info(pre_pin_info)
+                    if pre_pin_info is not None
+                    else await self._registered_repository_for_path(requested)
+                )
                 prior = self.store.get_task(str(params.get("task_id", "")))
                 if prior is not None:
                     legacy = self._execution_repository(legacy, prior)
-                checkout = await self._registered_checkout_for_path(
-                    Path(legacy.main_worktree_path), repository=legacy
+                checkout = (
+                    requested_checkout
+                    if Path(legacy.main_worktree_path).resolve()
+                    == Path(requested_checkout.canonical_path)
+                    and requested_checkout.repository_id == legacy.repository_id
+                    else await self._registered_checkout_for_path(
+                        Path(legacy.main_worktree_path), repository=legacy
+                    )
                 )
             else:
                 checkout = requested_checkout
@@ -2415,11 +2439,17 @@ class DaemonService:
         self,
         path: Path,
         repository: RepositoryRecord | None = None,
+        *,
+        inspected: RepositoryInfo | None = None,
     ) -> CheckoutRecord:
         """Resolve an invoked working tree to its additive physical checkout row."""
 
-        info: RepositoryInfo = await asyncio.to_thread(
-            inspect_repository, path, profile_id=self.paths.profile_id
+        info: RepositoryInfo = (
+            inspected
+            if inspected is not None
+            else await asyncio.to_thread(
+                inspect_repository, path, profile_id=self.paths.profile_id
+            )
         )
         record = repository or self._registered_repository_for_info(info)
         return self.store.ensure_checkout(

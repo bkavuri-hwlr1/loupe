@@ -186,3 +186,42 @@ def test_checkout_replacement_after_binding_read_fails_closed(
             administration.rmdir()
             displaced.rename(administration)
         authority.close()
+
+
+def test_owned_checkout_reuses_verified_binding_without_git_spawns(
+    tmp_path: Path,
+    repository: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from llm_cli.workspace import authority as authority_module
+
+    authority = _owner(tmp_path, repository, "observer")
+    try:
+        with authority.pin(repository):
+            pass
+        original_run_git = authority_module.run_git
+        spawns = 0
+
+        def counted_run_git(*args: Any, **kwargs: Any) -> Any:
+            nonlocal spawns
+            spawns += 1
+            return original_run_git(*args, **kwargs)
+
+        monkeypatch.setattr(authority_module, "run_git", counted_run_git)
+        assert authority.regime(repository)["regime"] == "legacy"
+        with authority.pin(repository):
+            assert authority.regime(repository)["regime"] == "legacy"
+        assert spawns == 0
+
+        config_path = repository / ".git" / "config"
+        config_path.write_text(
+            config_path.read_text(encoding="utf-8") + "\n[loupe]\nprobe = true\n",
+            encoding="utf-8",
+        )
+        assert authority.regime(repository)["regime"] == "legacy"
+        assert spawns == 1
+        with authority.pin(repository):
+            assert authority.regime(repository)["regime"] == "legacy"
+        assert spawns == 1
+    finally:
+        authority.close()
