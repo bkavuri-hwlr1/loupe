@@ -471,7 +471,11 @@ product and terminal command are Loupe and `loupe`.
 - Independent scope and base validation before shared publication, and trusted
   Git change-set validation for linked-worktree results.
 - Shared results applied to the checkout without changing HEAD, the index, or
-  refs; legacy background results retained on internal refs for explicit integration.
+  refs; Loupe never commits on its own during tasks or publication. Explicit
+  `loupe change export` commands can write portable patches/bundles or create
+  one exact-base commit (and optional new local branch) without touching HEAD,
+  the index, the working tree, or any existing ref. Legacy background results
+  remain retained on internal refs for explicit integration.
 - Local lexical retrieval, exact-vector retrieval, and a bounded relational
   knowledge graph, all able to degrade safely when optional components are
   unavailable.
@@ -894,6 +898,18 @@ Returning to shared mode requires an explicit `--publish`, `--hold`, `--export`,
 and resulting binding. Pending switches can be confirmed with their exact
 bootstrap sequence or rolled back; see the
 [workspace-switching guide](docs/isolated-workspaces.md#switch-from-scripts-or-another-terminal).
+
+Loupe never commits on its own, but you can explicitly export a held proposal,
+staged candidate, or published batch as a Git binary patch, a JSON bundle, or an
+exact-base commit (and optional new local branch):
+
+```sh
+loupe change export TASK_ID --to /absolute/change.patch
+loupe change export TASK_ID --format commit --branch review/my-change --message "Export reviewed change"
+```
+
+Commit exports never touch `HEAD`, the checkout index, the working tree, or any
+existing ref; see [source exports](docs/isolated-workspaces.md#export-source-changes).
 
 The initial broker commands make that boundary inspectable:
 

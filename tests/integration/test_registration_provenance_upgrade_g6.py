@@ -289,7 +289,7 @@ def test_schema_34_upgrade_classifies_all_six_cases_across_two_profiles(
         },
     )
 
-    # Upgrade profile-a to schema 35 and create an empty profile-b.
+    # Upgrade profile-a to schema 36 and create an empty profile-b.
     a_store = ControlStore(a_paths.control_db)
     a_store.initialize()
     a_auth = PhysicalAuthority(

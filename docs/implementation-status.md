@@ -98,16 +98,26 @@ the remaining planned capabilities are listed below.
   protocol change is needed. See
   [the CLI flow](isolated-workspaces.md#switch-from-scripts-or-another-terminal).
 
-- Source change exports (Wave 12 C22): `loupe change export ID --to DEST`
-  exports held task proposals, staged candidates and published batches as Git
-  binary patches or self-contained content-addressed JSON bundles. Exact source
-  identities and runtime exclusions remain attached to the original work.
-  Migration 34 stores profile-local metadata-only durable intents, with private
-  staging,
-  no-overwrite publication and identity-checked retry after a crash. Existing
-  checkout destinations require explicit `--into-checkout`; runtime files and
-  screened source never enter artifacts. No Git commit, reference or pull request
-  is created. See [source exports](isolated-workspaces.md#export-source-changes).
+- Source change exports (Wave 12 C22, Wave 13 C23): `loupe change export ID`
+  exports held task proposals, staged candidates and published batches from
+  shared and isolated sessions as Git binary patches (`--format patch`),
+  self-contained content-addressed JSON bundles (`--format bundle`), or
+  exact-base Git commits (`--format commit`, with optional `--branch NAME`,
+  `--onto REV`, and `--message TEXT`). Exact source identities and runtime
+  exclusions remain attached to the original work; runtime files and screened
+  source never enter artifacts, Git objects, SQLite, or logs. Migration 34
+  stores durable metadata-only file-export intents with private staging,
+  no-overwrite publication, and identity-checked retry (`--into-checkout`
+  required for checkout destinations). Migration 35 adds durable commit-export
+  intents (`commit_export_intents`) that build trees in a private index without
+  three-way merge or content conversions, fix commit timestamps and Git
+  identities for deterministic crash replay, create refs via compare-and-swap
+  against absent (`refs/heads/NAME` or `refs/llm-coord/exports/`), never run
+  hooks or commit signing, never touch `HEAD`, the checkout index, the working
+  tree, existing refs, or remotes, and trigger no outside Git operation or
+  watcher source change on open sessions. Pushing, pull requests, bundle import,
+  and multi-commit series remain deferred. See
+  [source exports](isolated-workspaces.md#export-source-changes).
 
 - Managed background processes (Wave 10 C14): isolated agents can start,
   inspect screened bounded output, and stop long-lived process groups. Shared
@@ -1377,21 +1387,24 @@ release tags (E4).
 
 Wave 13 is in progress; see [`parallel-work-plan.md`](parallel-work-plan.md#at-a-glance-wave-13).
 C24 (checkouts above 20,000 source paths keep working), E4 (the in-place
-upgrade check in CI) and G5 (the claim-free start design) are merged. C23
-merged its first step, building an exact-base Git tree for an export; commit
-and branch exports are not yet available from the CLI. F6 froze its protocol
-but has not run the embedding comparison. E2's live run still waits for
-provider sign-ins.
+upgrade check in CI), G5 (the claim-free start design), and C23 (exact-base
+commit and branch exports with control migration 35 and `--format commit`) are
+merged. F6 completed its frozen local embedding comparison and recorded a
+conclusive **no-go** for F4. E2's live run still waits for provider sign-ins.
 
-0.1.0a5 is prepared from what Wave 13 has merged; see its
-[release notes](release-notes/0.1.0a5.md). It lifts 0.1.0a4's 20,000-path
-limit and adds no migrations. A profile built by the unmodified 0.1.0a4
-source upgraded in place and kept working (D6).
+0.1.0a5 shipped C24's large-checkout handoff fix and E4's CI upgrade check to
+Homebrew on November 30, 2026; see its
+[release notes](release-notes/0.1.0a5.md). The `v0.1.0a5` tag is on `8445e0f`,
+and the tap's workflow upgraded from 0.1.0a4 and passed its smoke tests on
+Apple Silicon and Intel. It lifts 0.1.0a4's 20,000-path limit and adds no
+migrations. The [in-place upgrade check](../tests/fixtures/upgrade_in_place/README.md)
+now defaults to upgrading from 0.1.0a5 (retaining 0.1.0a4 as the other pinned
+source).
 
 [ADR 0011](adr/0011-claim-free-start-for-new-checkouts.md) accepts claim-free
 first registration for new checkouts (2026-11-18). It references C24's measured
 handoff costs. G6 implements durable per-physical-key registration provenance
-(account-wide `provenance/<key>.json` and control migration 35's
+(account-wide `provenance/<key>.json` and control migration 36's
 `checkout_registration_provenance` plus `checkout_regimes.regime_origin`), the
 read-only account-wide legacy inventory (with SQLite-authorizer-guarded peer
 registration lookups and published participating-profile snapshots, never
@@ -1401,10 +1414,28 @@ reading conversations), fail-closed six-case classification (`old`, `missing`,
 v3 markers yet. Regime selection (G7) and rollout evidence/default activation
 (G8) remain next.
 
-The [Wave 13 retrieval protocol](experiments/semantic-retrieval-f6-protocol.md)
-and lexical draw are frozen ahead of F6's embedding run. The product found
-18 of 30 selected Loupe reference files and 16 of 30 Django reference files
-at rank ten. The semantic comparison and F4 decision remain pending.
+**Wave 13 F6: offline semantic retrieval comparison (November 29, 2026) — F4
+gate: no-go.** Under the frozen
+[protocol](experiments/semantic-retrieval-f6-protocol.md) and lexical draw
+committed at `c6070f5` before any embedding ranks were computed, lexical
+Recall@10 found 18/30 Loupe reference files (40.00% headroom) and 16/30 Django
+reference files (46.67% headroom), matching the frozen lexical report exactly.
+Direct WordPiece token windowing (224 content tokens, stride 192,
+`all-MiniLM-L6-v2` ONNX on one local CPU thread) produced 3,651 Loupe and 7,835
+Django windows with 0.00% chunk and query truncation. Hybrid retrieval achieved
++13.33 macro Recall@10 points over lexical (70.00% vs 56.67%; paired stratified
+95% bootstrap CI [+3.33, +23.33] points) and no Recall@5 regression (+16.67
+Loupe, +23.33 Django), but missed the +5.00-point per-repository Recall@10
+floor on Loupe (+3.33 points: 19/30 vs 18/30, 2 gained and 1 lost; Django was
++23.33 points: 23/30 vs 16/30, 8 gained and 1 lost). Semantic-only Recall@10
+was 76.67% on Loupe and 83.33% on Django (80.00% macro); equal-weight RRF
+(`k = 60`) over 20-file lists displaced five Loupe semantic-only hits because
+of higher cross-arm overlap on Loupe's 139-file corpus. An independent
+recalculation from per-query ranks matched with zero mismatches. F4,
+`sqlite-vec` and task memory stay closed unless the user explicitly asks for
+semantic search; product code, defaults and dependencies are unchanged. See the
+[F6 report](experiments/semantic-retrieval-f6-2026-11-29.md) and
+[unmodified result](experiments/semantic-retrieval-f6-2026-11-29.json).
 
 The full phased design remains in
 [`llm-cli-implementation-plan.md`](llm-cli-implementation-plan.md).

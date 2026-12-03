@@ -730,11 +730,11 @@ def test_peer_inventory_never_reads_private_conversations_or_leaks_secrets(
         beta.close()
 
 
-def test_migration_35_backfills_provenance_and_enforces_monotonic_triggers(
+def test_migration_36_backfills_provenance_and_enforces_monotonic_triggers(
     tmp_path: Path,
 ) -> None:
     db = tmp_path / "control.sqlite3"
-    older = tuple(m for m in CONTROL_MIGRATIONS if m.version <= 34)
+    older = tuple(m for m in CONTROL_MIGRATIONS if m.version <= 35)
     key_legacy = "1" * 64
     key_workspace = "2" * 64
     with closing(connect_control(db)) as connection:

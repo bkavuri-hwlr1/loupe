@@ -210,7 +210,7 @@ account without inspecting other profiles' private conversations:
 - **Durable provenance.** Each acquired, transitioned or pruned physical key
   retains a checksummed, owner-only record at
   `<authority-root>/provenance/<physical-key>.json` and a monotonic local row in
-  `checkout_registration_provenance` (control migration 35). Provenance tracks
+  `checkout_registration_provenance` (control migration 36). Provenance tracks
   whether the key was ever registered, its monotonic regime and origin
   (`legacy`, `cutover` or `first_registration`), recorded paths and whether a
   legacy marker was retired by `authority prune`. It survives idle release,

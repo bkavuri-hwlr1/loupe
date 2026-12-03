@@ -1670,6 +1670,72 @@ BEGIN SELECT RAISE(ABORT,'source export request is immutable'); END;
     ),
     Migration(
         35,
+        "durable_commit_export_intents",
+        """
+CREATE TABLE commit_export_intents (
+    export_intent_id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    canonical_request_hash TEXT NOT NULL CHECK(length(canonical_request_hash)=64),
+    checkout_id TEXT NOT NULL REFERENCES checkouts(checkout_id),
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    source_workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+    source_kind TEXT NOT NULL CHECK(source_kind IN ('proposal','candidate','batch')),
+    source_id TEXT NOT NULL,
+    source_attempt INTEGER,
+    source_root TEXT NOT NULL,
+    runtime_paths_json TEXT NOT NULL,
+    source_manifest_json TEXT NOT NULL,
+    onto_rev TEXT,
+    parent_oid TEXT NOT NULL CHECK(length(parent_oid) IN (40,64)),
+    branch_name TEXT,
+    target_ref TEXT NOT NULL,
+    author_name TEXT NOT NULL CHECK(length(author_name)>0),
+    author_email TEXT NOT NULL CHECK(length(author_email)>0),
+    committer_name TEXT NOT NULL CHECK(length(committer_name)>0),
+    committer_email TEXT NOT NULL CHECK(length(committer_email)>0),
+    commit_timestamp TEXT NOT NULL CHECK(length(commit_timestamp)>0),
+    commit_message TEXT NOT NULL CHECK(length(commit_message)>0),
+    state TEXT NOT NULL CHECK(state IN (
+        'requested','tree_ready','commit_ready','publishing_ref','exported'
+    )),
+    state_version INTEGER NOT NULL DEFAULT 1 CHECK(state_version>0),
+    tree_oid TEXT CHECK(tree_oid IS NULL OR length(tree_oid) IN (40,64)),
+    commit_oid TEXT CHECK(commit_oid IS NULL OR length(commit_oid) IN (40,64)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    terminal_at INTEGER,
+    CHECK(
+        (branch_name IS NULL AND target_ref LIKE 'refs/llm-coord/exports/%')
+        OR (branch_name IS NOT NULL AND target_ref = 'refs/heads/' || branch_name)
+    ),
+    CHECK(state = 'requested' OR tree_oid IS NOT NULL),
+    CHECK(state IN ('requested','tree_ready') OR commit_oid IS NOT NULL),
+    CHECK(state <> 'exported' OR (
+        tree_oid IS NOT NULL AND commit_oid IS NOT NULL AND terminal_at IS NOT NULL
+    ))
+);
+CREATE INDEX commit_export_intents_source_idx
+    ON commit_export_intents(source_kind,source_id,source_attempt);
+CREATE INDEX commit_export_intents_checkout_ref_idx
+    ON commit_export_intents(checkout_id,target_ref);
+CREATE TRIGGER commit_export_request_immutable
+BEFORE UPDATE OF idempotency_key,canonical_request_hash,checkout_id,session_id,
+    source_workspace_id,source_kind,source_id,source_attempt,source_root,
+    runtime_paths_json,source_manifest_json,onto_rev,parent_oid,branch_name,
+    target_ref,author_name,author_email,committer_name,committer_email,
+    commit_timestamp,commit_message
+ON commit_export_intents
+BEGIN SELECT RAISE(ABORT,'commit export request is immutable'); END;
+CREATE TRIGGER commit_export_oid_immutable
+BEFORE UPDATE OF tree_oid,commit_oid
+ON commit_export_intents
+WHEN (OLD.tree_oid IS NOT NULL AND NEW.tree_oid IS NOT OLD.tree_oid)
+    OR (OLD.commit_oid IS NOT NULL AND NEW.commit_oid IS NOT OLD.commit_oid)
+BEGIN SELECT RAISE(ABORT,'commit export object IDs are immutable'); END;
+""",
+    ),
+    Migration(
+        36,
         "checkout_registration_provenance",
         """
 ALTER TABLE checkout_regimes ADD COLUMN regime_origin TEXT NOT NULL

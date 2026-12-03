@@ -8,6 +8,7 @@ read/decide/write sequence is serialized with every other writer.
 from __future__ import annotations
 
 import sqlite3
+import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -30,7 +31,11 @@ def connect_database(
     """
 
     database_path = Path(path).expanduser()
-    database_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        existing_mode = stat.S_IMODE(database_path.stat().st_mode)
+    except FileNotFoundError:
+        existing_mode = None
+        database_path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(
         database_path,
         timeout=timeout_seconds,
@@ -38,7 +43,8 @@ def connect_database(
     )
     # SQLite creates the file during connect.  Tighten an existing permissive
     # mode too; control metadata can reveal repository and task identities.
-    database_path.chmod(0o600)
+    if existing_mode != 0o600:
+        database_path.chmod(0o600)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute(f"PRAGMA busy_timeout = {max(1, int(timeout_seconds * 1000))}")

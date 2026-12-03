@@ -405,6 +405,8 @@ class SourceExporter:
         mode: str,
         digest: str,
         size: int | None,
+        *,
+        extra_commit: tuple[Path, str] | None = None,
     ) -> bytes | None:
         def matches(body: bytes | None) -> bool:
             return (
@@ -456,9 +458,25 @@ class SourceExporter:
             )
             if code == 0 and matches(body):
                 return body
+        if extra_commit is not None:
+            commit_repo, commit_oid = extra_commit
+            with suppress(OSError, ValueError):
+                code, body = _bounded_git(
+                    commit_repo,
+                    ["cat-file", "blob", f"{commit_oid}:{path}"],
+                    deadline=time.monotonic() + 30,
+                    limit=size if size is not None else MAX_SHARED_TEXT_BYTES,
+                )
+                if code == 0 and matches(body):
+                    return body
         return None
 
-    def _load(self, source: _Source) -> tuple[BatchFile, ...]:
+    def _load(
+        self,
+        source: _Source,
+        *,
+        extra_commit: tuple[Path, str] | None = None,
+    ) -> tuple[BatchFile, ...]:
         if source.kind == "proposal":
             files = decode_files(str(source.payload["proposal_json"]))
         elif source.kind == "batch":
@@ -499,6 +517,7 @@ class SourceExporter:
                     row["base_mode"],
                     row["base_digest"],
                     None,
+                    extra_commit=extra_commit,
                 )
             )
             if kind is not ObjectKind.ABSENT and before is None:
@@ -545,6 +564,7 @@ class SourceExporter:
                     item.base.mode,
                     item.base.digest,
                     item.base.size,
+                    extra_commit=extra_commit,
                 )
                 item = BatchFile(
                     item.relative_path,
@@ -580,9 +600,12 @@ class SourceExporter:
                 # receipts; actual private values never enter SQL or logs.
                 self.isolated.remember_process_values(workspace, values)
 
-    def _freeze(
-        self, source: _Source
-    ) -> tuple[list[dict[str, object]], tuple[str, ...]]:
+    def prepare_source(
+        self,
+        source: _Source,
+        *,
+        extra_commit: tuple[Path, str] | None = None,
+    ) -> tuple[tuple[BatchFile, ...], list[dict[str, object]], tuple[str, ...]]:
         runtime = source.runtime_paths
         workspace = self.store.get_workspace(source.workspace_id)
         if (
@@ -594,15 +617,24 @@ class SourceExporter:
                 workspace.workspace_id, source_manifest=False
             )
             runtime = tuple(sorted(set(runtime) | set(state.runtime_paths)))
-        files = self._load(source)
+        files = self._load(source, extra_commit=extra_commit)
         check_export_privacy(source.root, files, runtime)
         manifest = export_manifest(files)
+        return files, manifest, runtime
+
+    def persist_bodies(self, files: tuple[BatchFile, ...]) -> None:
         for item in files:
             for body in (item.original, item.content):
                 if body is not None:
                     write_export_artifact(
                         self.bodies, _hash(body), body, lambda phase: None
                     )
+
+    def _freeze(
+        self, source: _Source
+    ) -> tuple[list[dict[str, object]], tuple[str, ...]]:
+        files, manifest, runtime = self.prepare_source(source)
+        self.persist_bodies(files)
         return manifest, runtime
 
     def _cached_files(self, row: dict[str, Any]) -> tuple[BatchFile, ...]:
@@ -731,6 +763,16 @@ class SourceExporter:
             ).encode()
         )
         with self._lock():
+            with self.store.connection() as connection:
+                bound_commit = connection.execute(
+                    "SELECT 1 FROM commit_export_intents WHERE export_intent_id=?",
+                    (intent_id,),
+                ).fetchone()
+            if bound_commit is not None:
+                raise LlmCoordError(
+                    ErrorCode.CONFIG_INVALID,
+                    "export intent is already bound to different arguments",
+                )
             row = self.get(intent_id)
             if row is not None and row["canonical_request_hash"] != request_hash:
                 raise LlmCoordError(
@@ -1213,6 +1255,30 @@ def export_source(
     params: Mapping[str, Any],
     isolated: IsolatedWorkspaceManager | None = None,
 ) -> dict[str, Any]:
+    kind, strategy = params.get("kind"), params.get("format", "patch")
+    if kind not in (None, *_KINDS) or strategy not in ("patch", "bundle", "commit"):
+        raise LlmCoordError(
+            ErrorCode.CONFIG_INVALID, "invalid source export kind or format"
+        )
+    if strategy == "commit":
+        if params.get("destination") is not None:
+            raise LlmCoordError(
+                ErrorCode.CONFIG_INVALID,
+                "--to is only valid with --format patch or bundle",
+            )
+        if params.get("into_checkout"):
+            raise LlmCoordError(
+                ErrorCode.CONFIG_INVALID,
+                "--into-checkout is only valid with --format patch or bundle",
+            )
+        from llm_cli.workspace.commit_exports import export_commit_source
+
+        return export_commit_source(store, paths, params, isolated=isolated)
+    if any(params.get(name) is not None for name in ("branch", "onto", "message")):
+        raise LlmCoordError(
+            ErrorCode.CONFIG_INVALID,
+            "--branch, --onto, and --message require --format commit",
+        )
     required = ("identifier", "destination", "export_intent_id")
     if any(
         not isinstance(params.get(name), str) or not params[name] for name in required
@@ -1220,11 +1286,6 @@ def export_source(
         raise LlmCoordError(
             ErrorCode.CONFIG_INVALID,
             "source export requires ID, destination, and intent",
-        )
-    kind, strategy = params.get("kind"), params.get("format", "patch")
-    if kind not in (None, *_KINDS) or strategy not in ("patch", "bundle"):
-        raise LlmCoordError(
-            ErrorCode.CONFIG_INVALID, "invalid source export kind or format"
         )
     protected: tuple[Path, ...] = (
         paths.config_dir,
