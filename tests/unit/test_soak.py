@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import sys
 from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -211,3 +212,243 @@ def test_repeated_updates_and_undo_retain_previous_accepted_bytes(
         assert result["accepted_paths"] == (4 if growing else 2)
     finally:
         shutil.rmtree(root)
+
+
+def test_all_pressures_and_negative_control_requirements(soak: ModuleType) -> None:
+    args = soak.normalize(soak.parser().parse_args(["--all-pressures"]))
+    assert args.cutover_checkout
+    assert args.watchers
+    assert args.isolated_process
+    assert args.ownership_loss
+    lane_list = soak.lanes(args)
+    assert [
+        (lane.name, lane.checkout, lane.mode, lane.process) for lane in lane_list
+    ] == [
+        ("shared", "legacy", "shared", False),
+        ("isolated", "legacy", "isolated", True),
+        ("workspace-shared", "workspace", "shared", False),
+    ]
+    for flag in (
+        "--inject-missed-watch-event",
+        "--inject-build-leak",
+        "--inject-ownership-hold",
+    ):
+        with pytest.raises(SystemExit):
+            soak.normalize(soak.parser().parse_args([flag]))
+
+
+@pytest.mark.parametrize(
+    "field,changed",
+    [
+        ("regime", "workspace"),
+        ("regime_origin", "cutover"),
+        ("generation", 2),
+        ("execution_contract", "workspace_v1"),
+        ("provenance_regime", "workspace"),
+        ("provenance_origin", "cutover"),
+        ("provenance_generation", 2),
+    ],
+)
+def test_regime_invariant_detects_unexpected_change(
+    soak: ModuleType, field: str, changed: Any
+) -> None:
+    baseline = {
+        "regime": "legacy",
+        "regime_origin": "legacy",
+        "generation": 0,
+        "execution_contract": "claim_backed_v1",
+        "provenance_regime": "legacy",
+        "provenance_origin": "legacy",
+        "provenance_generation": 0,
+    }
+    soak.check_regime("legacy", baseline, dict(baseline))
+    mutated = {**baseline, field: changed}
+    with pytest.raises(
+        soak.InvariantFailure, match=f"regime or origin changed unexpectedly.*{field}"
+    ):
+        soak.check_regime("legacy", baseline, mutated)
+
+
+def test_build_leak_detector_catches_paths_and_markers(
+    soak: ModuleType, tmp_path: Path
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "docs").mkdir(parents=True)
+    (repo / "docs/a.txt").write_text("clean source\n")
+    assert soak.find_build_leaks(repo, [("docs/a.txt", b"clean source\n")]) == []
+    assert soak.find_build_leaks(repo, [("build/output.txt", b"ok")]) == [
+        "published build/output.txt"
+    ]
+    assert soak.find_build_leaks(
+        repo, [("docs/a.txt", f"x {soak.BUILD_MARKER}1\n".encode())]
+    ) == ["published docs/a.txt"]
+    (repo / "docs/leak.txt").write_text(f"leaked {soak.BUILD_MARKER}2\n")
+    assert soak.find_build_leaks(repo, []) == ["primary checkout docs/leak.txt"]
+    (repo / "docs/leak.txt").unlink()
+    (repo / "build").mkdir()
+    assert soak.find_build_leaks(repo, []) == ["primary checkout repo/build"]
+
+
+def test_watch_window_health_requires_native_activity_without_recent_loss(
+    soak: ModuleType, tmp_path: Path
+) -> None:
+    root = tmp_path / "repo"
+    assert not soak.watch_window_healthy(None, root, 100.0)
+    assert not soak.watch_window_healthy({}, root, 100.0)
+    assert not soak.watch_window_healthy(
+        {str(root): {"narrowed": 0, "full": 0, "last_unhealthy_at": 0.0}}, root, 100.0
+    )
+    assert not soak.watch_window_healthy(
+        {str(root): {"narrowed": 5, "full": 1, "last_unhealthy_at": 100.5}},
+        root,
+        100.0,
+    )
+    assert soak.watch_window_healthy(
+        {str(root): {"narrowed": 5, "full": 1, "last_unhealthy_at": 50.0}},
+        root,
+        100.0,
+    )
+
+
+def test_pmset_log_parser_extracts_sleep_wake_events_within_window(
+    soak: ModuleType,
+) -> None:
+    sample_log = "\n".join(
+        [
+            "2026-12-04 07:00:00 -0800 Sleep    Entering Sleep state ('Idle Sleep')",
+            "2026-12-04 08:15:00 -0800 Sleep    Entering Sleep ('Clamshell Sleep')",
+            "2026-12-04 08:18:30 -0800 Wake     Wake from Deep Idle [CDNVA]",
+            "2026-12-04 08:19:00 -0800 Assertions PID 123(caffeinate) PreventSleep",
+            "2026-12-04 08:25:00 -0800 DarkWake DarkWake from Normal Sleep",
+            "2026-12-04 12:00:00 -0800 Wake     Outside run window",
+        ]
+    )
+    started = datetime(2026, 12, 4, 16, 0, 0, tzinfo=UTC)
+    finished = datetime(2026, 12, 4, 17, 0, 0, tzinfo=UTC)
+    events = soak.parse_pmset_log(sample_log, started, finished)
+    assert [event["kind"] for event in events] == ["Sleep", "Wake", "DarkWake"]
+    assert events[0]["at"] == "2026-12-04T16:15:00+00:00"
+    assert "Clamshell Sleep" in events[0]["detail"]
+
+
+def test_e5_all_pressures_and_pmset_attachment_pass_end_to_end(
+    soak: ModuleType, tmp_path: Path
+) -> None:
+    pmset_file = tmp_path / "pmset.log"
+    now_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S +0000")
+    pmset_file.write_text(f"{now_utc} Wake     Synthetic wake during test\n")
+    args = options(
+        soak,
+        tmp_path,
+        "--all-pressures",
+        "--max-cycles",
+        "2",
+        "--idle-every",
+        "1",
+        "--takeover-every",
+        "2",
+        "--idle-release-seconds",
+        "5",
+        "--watch-burst",
+        "3",
+        "--pmset-log",
+        str(pmset_file),
+    )
+    args.duration = 120
+    result = soak.run(args)
+    assert result["status"] == "passed", result
+    assert result["cycles"] == 2
+    assert result["restarts"] == 2
+    assert result["disposable_root_removed"]
+    assert not Path(result["root"]).exists()
+    assert result["pressures"]["cutover_checkout"]
+    assert result["pressures"]["watchers"]
+    assert result["pressures"]["isolated_process"]
+    assert result["pressures"]["ownership_loss"]
+    assert "G7" in result["pressures"]["first_registration"]
+    assert result["regimes"]["legacy"]["regime"] == "legacy"
+    assert result["regimes"]["workspace"]["regime"] == "workspace"
+    assert result["regimes"]["workspace"]["regime_origin"] == "cutover"
+    counters = result["counters"]
+    assert counters["regime_checks"] >= 6
+    assert counters["watch_bursts"] == 4
+    assert counters["watch_edits"] == 12
+    assert counters["watch_reported"] == 12
+    assert counters["build_outputs"] == 2
+    assert counters["build_publications_checked"] >= 4
+    assert counters["idle_releases"] == 1
+    assert counters["takeovers"] == 1
+    assert counters["handbacks"] == 1
+    assert counters["handoff_notices"] >= 4
+    assert counters["peer_publications"] == 1
+    assert any(event["kind"] == "Wake" for event in result["power_events"])
+    samples_lines = [
+        json.loads(line)
+        for line in Path(result["samples_file"]).read_text().splitlines()
+        if line.strip()
+    ]
+    assert len(samples_lines) == 3
+    assert samples_lines[-1]["final"] is True
+
+
+def test_injected_regime_change_fails_soak(soak: ModuleType, tmp_path: Path) -> None:
+    result = soak.run(
+        options(soak, tmp_path, "--cutover-checkout", "--inject-regime-change")
+    )
+    try:
+        assert result["status"] == "failed", result
+        assert "regime or origin changed unexpectedly" in result["failure"]
+    finally:
+        shutil.rmtree(result["root"])
+
+
+def test_injected_missed_watch_event_fails_soak(
+    soak: ModuleType, tmp_path: Path
+) -> None:
+    result = soak.run(
+        options(
+            soak,
+            tmp_path,
+            "--watchers",
+            "--watch-burst",
+            "2",
+            "--watch-report-timeout",
+            "5",
+            "--inject-missed-watch-event",
+        )
+    )
+    try:
+        assert result["status"] == "failed", result
+        assert "outside edit not reported" in result["failure"]
+        assert "while watchers were healthy" in result["failure"]
+    finally:
+        shutil.rmtree(result["root"])
+
+
+def test_injected_build_leak_fails_soak(soak: ModuleType, tmp_path: Path) -> None:
+    result = soak.run(
+        options(soak, tmp_path, "--isolated-process", "--inject-build-leak")
+    )
+    try:
+        assert result["status"] == "failed", result
+        assert "build output reached a publication" in result["failure"]
+    finally:
+        shutil.rmtree(result["root"])
+
+
+def test_injected_ownership_hold_fails_soak(soak: ModuleType, tmp_path: Path) -> None:
+    result = soak.run(
+        options(
+            soak,
+            tmp_path,
+            "--ownership-loss",
+            "--idle-release-seconds",
+            "1",
+            "--inject-ownership-hold",
+        )
+    )
+    try:
+        assert result["status"] == "failed", result
+        assert "ownership was not handed back by soak-peer" in result["failure"]
+    finally:
+        shutil.rmtree(result["root"])
