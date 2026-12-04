@@ -8,6 +8,7 @@ import json
 import shutil
 import sqlite3
 import sys
+from contextlib import closing
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -182,7 +183,7 @@ def test_repeated_updates_and_undo_retain_previous_accepted_bytes(
         assert result["cycles"] == 2 and result["restarts"] == 2
         assert result["workload"] == ("growing_paths" if growing else "bounded_paths")
         data = root / "data/llm-coord/profiles/soak"
-        with sqlite3.connect(data / "control.sqlite3") as connection:
+        with closing(sqlite3.connect(data / "control.sqlite3")) as connection:
             requests = [
                 json.loads(row[0])
                 for row in connection.execute(

@@ -30,7 +30,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -705,8 +706,19 @@ JOURNAL_CHECKS = {
 }
 
 
+@contextmanager
+def _connect(database: Path) -> Iterator[sqlite3.Connection]:
+    """Open a SQLite connection and deterministically close it on exit."""
+    connection = sqlite3.connect(database)
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
 def check_journals(database: Path) -> None:
-    with sqlite3.connect(database) as connection:
+    with _connect(database) as connection:
         for table, condition in JOURNAL_CHECKS.items():
             count = connection.execute(
                 f"SELECT count(*) FROM {table} WHERE {condition}"
@@ -750,7 +762,11 @@ class Daemon:
         suffix = "" if profile == MAIN_PROFILE else f"-{profile}"
         self.log = (root / f"daemon-console{suffix}.log").open("ab")
         self.daemon_script = root / "frozen-soak.py"
-        self.start()
+        try:
+            self.start()
+        except BaseException:
+            self.close()
+            raise
 
     def rpc(self, method: str, **params: Any) -> Any:
         before = time.monotonic()
@@ -792,7 +808,7 @@ class Daemon:
         self.start()
 
     def task_state(self, task_id: str) -> str:
-        with sqlite3.connect(self.paths.control_db) as connection:
+        with _connect(self.paths.control_db) as connection:
             row = connection.execute(
                 "SELECT CASE WHEN w.status='awaiting_review' THEN w.status "
                 "ELSE t.state END FROM tasks t LEFT JOIN task_workflows w "
@@ -805,7 +821,7 @@ class Daemon:
         def done() -> bool:
             state = self.task_state(task_id)
             if state in {"failed", "cancelled"}:
-                with sqlite3.connect(self.paths.control_db) as connection:
+                with _connect(self.paths.control_db) as connection:
                     events = connection.execute(
                         "SELECT event_type,payload_json FROM task_events "
                         "WHERE task_id=? "
@@ -824,7 +840,7 @@ class Daemon:
         return dict(self.rpc("workspace.status", path=str(repository))["authority"])
 
     def handoffs(self, repository: Path) -> list[dict[str, Any]]:
-        with sqlite3.connect(self.paths.control_db) as connection:
+        with _connect(self.paths.control_db) as connection:
             rows = connection.execute(
                 "SELECT e.payload_json FROM checkout_events e JOIN checkouts c "
                 "USING(checkout_id) WHERE c.canonical_path=? AND "
@@ -866,7 +882,7 @@ class Daemon:
     def published(self, seen: set[str]) -> list[tuple[str, bytes | None]]:
         """Paths and candidate bodies of publications not checked before."""
         result: list[tuple[str, bytes | None]] = []
-        with sqlite3.connect(self.paths.control_db) as connection:
+        with _connect(self.paths.control_db) as connection:
             rows = connection.execute(
                 "SELECT batch_id,request_json FROM workspace_batches "
                 "WHERE state='published'"
@@ -885,14 +901,16 @@ class Daemon:
         return result
 
     def close(self) -> None:
-        if self.process is not None and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait(timeout=5)
-        self.log.close()
+        try:
+            if self.process is not None and self.process.poll() is None:
+                self.process.terminate()
+                try:
+                    self.process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=5)
+        finally:
+            self.log.close()
 
 
 class Cluster(Daemon):
@@ -939,8 +957,12 @@ class Cluster(Daemon):
             paths.config_file.write_text(config)
         self.samples: list[dict[str, float | int]] = []
         super().__init__(root, MAIN_PROFILE, env)
-        for path in self.repositories.values():
-            self.rpc("repo.add", path=str(path))
+        try:
+            for path in self.repositories.values():
+                self.rpc("repo.add", path=str(path))
+        except BaseException:
+            self.close()
+            raise
 
     def invariants(
         self,
@@ -955,7 +977,7 @@ class Cluster(Daemon):
             verify_files(self.repository, expected)  # type: ignore[arg-type]
         check_journals(self.paths.control_db)
         if final:
-            with sqlite3.connect(self.paths.control_db) as connection:
+            with _connect(self.paths.control_db) as connection:
                 count = connection.execute(
                     "SELECT count(*) FROM workspaces "
                     "WHERE mode='isolated' AND state='active'"
@@ -1476,7 +1498,7 @@ class Soak:
             bursts.append((lane, repository, session, chosen))
 
         def all_verified() -> bool:
-            with sqlite3.connect(cluster.paths.control_db) as connection:
+            with _connect(cluster.paths.control_db) as connection:
                 for lane, _repo, _session, paths in bursts:
                     count = connection.execute(
                         "SELECT count(*) FROM workspace_external_observations "
@@ -1500,7 +1522,7 @@ class Soak:
         for _lane, _repo, session, _paths in bursts:
             cluster.rpc("workspace.read_file", **session, relative_path="docs/base.txt")
         before_by_lane: dict[str, int] = {}
-        with sqlite3.connect(cluster.paths.control_db) as connection:
+        with _connect(cluster.paths.control_db) as connection:
             for lane, repository, _session, _paths in bursts:
                 before_by_lane[lane.name] = connection.execute(
                     "SELECT coalesce(max(e.sequence),0) FROM checkout_events e JOIN "
@@ -1523,7 +1545,7 @@ class Soak:
             session: Mapping[str, str],
             paths: Sequence[str],
         ) -> set[str]:
-            with sqlite3.connect(cluster.paths.control_db) as connection:
+            with _connect(cluster.paths.control_db) as connection:
                 rows = connection.execute(
                     "SELECT e.payload_json FROM checkout_events e JOIN checkouts c"
                     " USING(checkout_id) WHERE c.canonical_path=? AND "
@@ -1942,31 +1964,38 @@ def run(options: argparse.Namespace) -> dict[str, Any]:
         if soak is not None:
             soak.stop.set()
             soak.release_all()
+            if soak.editor.thread.is_alive():
+                soak.editor.thread.join(timeout=5)
             cluster = soak.cluster
-            record.update(
-                restarts=cluster.restarts,
-                counters=asdict(soak.counters),
-                regimes=soak.regimes,
-                samples=cluster.samples,
-                rpc_latency_ms={
-                    "count": len(cluster.latencies),
-                    "p50": percentile(cluster.latencies, 0.5),
-                    "p95": percentile(cluster.latencies, 0.95),
-                    "p99": percentile(cluster.latencies, 0.99),
-                    "max": max(cluster.latencies, default=0),
-                },
-            )
-            if options.watchers:
-                record["watch_health"] = soak.watch_health()
-            if soak.peer is not None:
-                with_peer = soak.peer
-                record["peer_rpc_latency_ms"] = {
-                    "count": len(with_peer.latencies),
-                    "p99": percentile(with_peer.latencies, 0.99),
-                    "max": max(with_peer.latencies, default=0),
-                }
-                with_peer.close()
-            cluster.close()
+            try:
+                record.update(
+                    restarts=cluster.restarts,
+                    counters=asdict(soak.counters),
+                    regimes=soak.regimes,
+                    samples=cluster.samples,
+                    rpc_latency_ms={
+                        "count": len(cluster.latencies),
+                        "p50": percentile(cluster.latencies, 0.5),
+                        "p95": percentile(cluster.latencies, 0.95),
+                        "p99": percentile(cluster.latencies, 0.99),
+                        "max": max(cluster.latencies, default=0),
+                    },
+                )
+                if options.watchers:
+                    record["watch_health"] = soak.watch_health()
+                if soak.peer is not None:
+                    with_peer = soak.peer
+                    record["peer_rpc_latency_ms"] = {
+                        "count": len(with_peer.latencies),
+                        "p99": percentile(with_peer.latencies, 0.99),
+                        "max": max(with_peer.latencies, default=0),
+                    }
+            finally:
+                try:
+                    if soak.peer is not None:
+                        soak.peer.close()
+                finally:
+                    cluster.close()
         finished_wall = datetime.now(UTC)
         record.update(
             cycles=completed,
