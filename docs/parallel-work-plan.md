@@ -77,11 +77,8 @@ plan is fully implemented, so this wave draws on three other sources:
 | E2 | Live provider checks (*live*) | Reliability | S | your sign-in, by 2026-12-11 | — | 13 |
 | D6 | Release 0.1.0a5 | Operations | S | C24 merged | — | after C24 |
 
-**Status (2026-11-30).** C24 (#102), E4 (#104) and G5 (#106) are merged.
-C23 is implemented end to end (PR #103 merged the private-index exact-base tree
-builder; the follow-up completes deterministic commit/ref creation, control
-migration 35, `--format commit` / `--branch` / `--onto` / `--message`, and
-docs). F6 (#105, #109) completed its frozen local embedding comparison and
+**Status (2026-12-02).** C24 (#102), E4 (#104), G5 (#106) and C23 (#103, #111)
+are merged. F6 (#105, #109) completed its frozen local embedding comparison and
 recorded a conclusive **no-go** for F4. E2 has not run. D6 shipped 0.1.0a5
 (#108).
 
@@ -2751,6 +2748,22 @@ tests.
   empty profile after the upgrade, is never classified as new.
 - `authority prune` keeps the provenance record.
 - No code path writes the new marker format yet.
+
+**Implemented (G6).** Control migration 36 adds monotonic
+`checkout_registration_provenance` (backfilled from existing bindings/regimes)
+and `checkout_regimes.regime_origin` / `first_registration_id`. Account-wide
+checksummed provenance records under `provenance/<key>.json` survive idle
+release, restart, profile handoff, path renames and `authority prune` (which
+persists `marker_pruned: true` before retiring eligible legacy records and
+treats v2 and v3 markers as permanent `regime_tombstone` entries). Read-only
+`legacy_inventory()` and `publish_inventory()` collect known physical keys and
+unresolved registrations across participating and discovered profiles using a
+strict SQLite table authorizer so peer private conversations are never read.
+`classify_checkout()` distinguishes `old`, `missing`, `moved`, `pruned`, `new`
+and `ambiguous` and fails closed whenever prior use cannot be ruled out. The v3
+first-registration marker schema (`regime_origin = "first_registration"`,
+without cutover intent/checkpoint fields) is defined and parsed while all
+production write paths remain strictly v1/v2 until G7.
 
 ### G7. Claim-free first registration
 

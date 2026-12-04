@@ -1387,11 +1387,10 @@ release tags (E4).
 
 Wave 13 is in progress; see [`parallel-work-plan.md`](parallel-work-plan.md#at-a-glance-wave-13).
 C24 (checkouts above 20,000 source paths keep working), E4 (the in-place
-upgrade check in CI), and G5 (the claim-free start design) are merged, and C23
-(exact-base commit and branch exports with control migration 35 and
-`--format commit`) is implemented. F6 completed its frozen local embedding
-comparison and recorded a conclusive **no-go** for F4. E2's live run still
-waits for provider sign-ins.
+upgrade check in CI), G5 (the claim-free start design), and C23 (exact-base
+commit and branch exports with control migration 35 and `--format commit`) are
+merged. F6 completed its frozen local embedding comparison and recorded a
+conclusive **no-go** for F4. E2's live run still waits for provider sign-ins.
 
 0.1.0a5 shipped C24's large-checkout handoff fix and E4's CI upgrade check to
 Homebrew on November 30, 2026; see its
@@ -1404,8 +1403,16 @@ source).
 
 [ADR 0011](adr/0011-claim-free-start-for-new-checkouts.md) accepts claim-free
 first registration for new checkouts (2026-11-18). It references C24's measured
-handoff costs. Implementation is planned as G6–G8; the default changes only
-after G8's rollout evidence is approved.
+handoff costs. G6 implements durable per-physical-key registration provenance
+(account-wide `provenance/<key>.json` and control migration 36's
+`checkout_registration_provenance` plus `checkout_regimes.regime_origin`), the
+read-only account-wide legacy inventory (with SQLite-authorizer-guarded peer
+registration lookups and published participating-profile snapshots, never
+reading conversations), fail-closed six-case classification (`old`, `missing`,
+`moved`, `pruned`, `new`, `ambiguous`), provenance preservation across
+`authority prune`, and the v3 first-registration marker parser without writing
+v3 markers yet. Regime selection (G7) and rollout evidence/default activation
+(G8) remain next.
 
 **Wave 13 F6: offline semantic retrieval comparison (November 29, 2026) — F4
 gate: no-go.** Under the frozen

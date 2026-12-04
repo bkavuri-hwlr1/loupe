@@ -11,19 +11,22 @@ import ctypes
 import fcntl
 import functools
 import hashlib
+import json
 import os
 import platform
 import pwd
 import secrets
+import sqlite3
 import stat
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+import urllib.parse
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from llm_cli.config.models import (
     DEFAULT_ISOLATED_SOURCE_MAX_PATHS,
@@ -31,6 +34,7 @@ from llm_cli.config.models import (
 )
 from llm_cli.errors import ErrorCode, LlmCoordError
 from llm_cli.git.environment import run_git
+from llm_cli.paths import reject_symlink_components
 from llm_cli.workspace.installation import (
     InstallationIdentity,
     encode,
@@ -38,6 +42,8 @@ from llm_cli.workspace.installation import (
     private_read,
     private_write,
     recovery_error,
+    validate_peer_database,
+    validate_private_directory_readonly,
 )
 
 if TYPE_CHECKING:
@@ -64,6 +70,731 @@ _STORE_HELD: contextvars.ContextVar[tuple[str, int, int] | None] = (
 )
 
 _REGIME_RANKS = {"legacy": 0, "transition": 1, "workspace": 2}
+MARKER_VERSION_LEGACY = 1
+MARKER_VERSION_CUTOVER = 2
+MARKER_VERSION_FIRST_REGISTRATION = 3
+PROVENANCE_VERSION = 1
+INVENTORY_VERSION = 1
+INVENTORY_MAX_BYTES = 4 * 1024 * 1024
+MAX_PROVENANCE_PATHS = 32
+
+RegimeOrigin = Literal["legacy", "cutover", "first_registration"]
+CheckoutClassificationKind = Literal[
+    "old", "missing", "moved", "pruned", "new", "ambiguous"
+]
+
+_V3_MARKER_KEYS = frozenset(
+    {
+        "version",
+        "physical_key",
+        "binding",
+        "generation",
+        "state",
+        "execution_contract",
+        "regime",
+        "regime_origin",
+        "regime_generation",
+        "first_registration_id",
+        "decided_at",
+        "decided_by_profile",
+        "decided_by_database_instance_id",
+        "owner_profile",
+        "database_instance_id",
+        "daemon_boot",
+        "checkout_id",
+        "journal_id",
+        "journal_kind",
+    }
+)
+_V1_FORBIDDEN_KEYS = frozenset(
+    {
+        "regime",
+        "regime_origin",
+        "regime_generation",
+        "regime_checkpoint",
+        "regime_intent_id",
+        "first_registration_id",
+        "decided_at",
+        "decided_by_profile",
+        "decided_by_database_instance_id",
+    }
+)
+_V2_FORBIDDEN_KEYS = frozenset(
+    {
+        "regime_origin",
+        "first_registration_id",
+        "decided_at",
+        "decided_by_profile",
+        "decided_by_database_instance_id",
+    }
+)
+_ALLOWED_INVENTORY_TABLES = frozenset(
+    {
+        "sqlite_schema",
+        "sqlite_master",
+        "schema_migrations",
+        "authority_installation",
+        "authority_checkouts",
+        "checkout_regimes",
+        "checkout_registration_provenance",
+        "legacy_claim_bindings",
+        "authority_journals",
+        "repositories",
+        "checkouts",
+        "repository_registration_provenance",
+    }
+)
+
+
+def _is_hex64(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+def _valid_binding(binding: object) -> bool:
+    if not isinstance(binding, dict):
+        return False
+    if binding.get("version") != 1 or binding.get("object_format") not in {
+        "sha1",
+        "sha256",
+    }:
+        return False
+    for name in ("root", "admin", "common"):
+        entry = binding.get(name)
+        if not isinstance(entry, dict):
+            return False
+        for key in ("dev", "ino", "birth_ns", "generation"):
+            val = entry.get(key)
+            if type(val) is not int or val < 0:
+                return False
+    return True
+
+
+def _binding_physical_key(binding: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        encode(
+            {key: binding[key] for key in ("version", "root", "admin", "object_format")}
+        )
+    ).hexdigest()
+
+
+def _peer_db_authorizer(
+    action: int,
+    arg1: str | None,
+    arg2: str | None,
+    db_name: str | None,
+    trigger_name: str | None,
+) -> int:
+    """Permit strictly read-only SELECTs against registration metadata tables only."""
+    del arg2, db_name, trigger_name
+    if action == sqlite3.SQLITE_SELECT:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_READ:
+        if arg1 is not None and arg1.lower() in _ALLOWED_INVENTORY_TABLES:
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+    return sqlite3.SQLITE_DENY
+
+
+def _merge_paths(
+    existing: Sequence[str], addition: str | None = None
+) -> tuple[str, ...]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for item in existing:
+        if item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    if addition is not None and addition not in seen:
+        seen.add(addition)
+        ordered.append(addition)
+    if len(ordered) > MAX_PROVENANCE_PATHS:
+        ordered = [ordered[0], *ordered[-(MAX_PROVENANCE_PATHS - 1) :]]
+    return tuple(ordered)
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorityMarker:
+    version: int
+    physical_key: str
+    binding: dict[str, Any]
+    generation: int
+    state: str
+    execution_contract: str
+    regime: str
+    regime_origin: RegimeOrigin
+    regime_generation: int
+    owner_profile: str
+    database_instance_id: str
+    daemon_boot: str
+    checkout_id: str | None
+    journal_id: str | None
+    journal_kind: str | None
+    regime_intent_id: str | None = None
+    regime_checkpoint: str | None = None
+    first_registration_id: str | None = None
+    decided_at: int | None = None
+    decided_by_profile: str | None = None
+    decided_by_database_instance_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class CheckoutProvenance:
+    version: int
+    physical_key: str
+    binding: dict[str, Any]
+    ever_registered: bool
+    regime: str
+    regime_origin: RegimeOrigin
+    regime_generation: int
+    marker_version: int | None
+    first_registration_id: str | None
+    cutover_intent_id: str | None
+    first_seen_at: int
+    first_profile: str | None
+    first_database_instance_id: str | None
+    last_seen_at: int
+    last_profile: str | None
+    last_database_instance_id: str | None
+    last_known_path: str | None
+    known_paths: tuple[str, ...]
+    last_marker_generation: int
+    marker_pruned: bool
+    pruned_at: int | None
+    pruned_by_profile: str | None
+    pruned_by_database_instance_id: str | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "physical_key": self.physical_key,
+            "binding": self.binding,
+            "ever_registered": self.ever_registered,
+            "regime": self.regime,
+            "regime_origin": self.regime_origin,
+            "regime_generation": self.regime_generation,
+            "marker_version": self.marker_version,
+            "first_registration_id": self.first_registration_id,
+            "cutover_intent_id": self.cutover_intent_id,
+            "first_seen_at": self.first_seen_at,
+            "first_profile": self.first_profile,
+            "first_database_instance_id": self.first_database_instance_id,
+            "last_seen_at": self.last_seen_at,
+            "last_profile": self.last_profile,
+            "last_database_instance_id": self.last_database_instance_id,
+            "last_known_path": self.last_known_path,
+            "known_paths": list(self.known_paths),
+            "last_marker_generation": self.last_marker_generation,
+            "marker_pruned": self.marker_pruned,
+            "pruned_at": self.pruned_at,
+            "pruned_by_profile": self.pruned_by_profile,
+            "pruned_by_database_instance_id": self.pruned_by_database_instance_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CheckoutClassification:
+    classification: CheckoutClassificationKind
+    is_new: bool
+    physical_key: str | None
+    canonical_path: str | None
+    regime: str
+    regime_origin: RegimeOrigin
+    regime_generation: int
+    marker_version: int | None
+    first_registration_id: str | None
+    requires_recovery: bool
+    reasons: tuple[str, ...]
+    previous_paths: tuple[str, ...]
+    provenance: dict[str, Any] | None
+    unresolved_registrations: tuple[dict[str, Any], ...]
+    inventory_issues: tuple[dict[str, Any], ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "classification": self.classification,
+            "is_new": self.is_new,
+            "physical_key": self.physical_key,
+            "canonical_path": self.canonical_path,
+            "regime": self.regime,
+            "regime_origin": self.regime_origin,
+            "regime_generation": self.regime_generation,
+            "marker_version": self.marker_version,
+            "first_registration_id": self.first_registration_id,
+            "requires_recovery": self.requires_recovery,
+            "reasons": list(self.reasons),
+            "previous_paths": list(self.previous_paths),
+            "provenance": self.provenance,
+            "unresolved_registrations": list(self.unresolved_registrations),
+            "inventory_issues": list(self.inventory_issues),
+        }
+
+
+def parse_authority_marker(raw: dict[str, Any]) -> AuthorityMarker:
+    """Validate and parse a checksummed authority marker (v1, v2, or v3)."""
+    if not isinstance(raw, dict):
+        raise recovery_error("authority marker is not an object")
+    version = raw.get("version")
+    physical_key = raw.get("physical_key")
+    binding = raw.get("binding")
+    generation = raw.get("generation")
+    state = raw.get("state")
+    contract = raw.get("execution_contract")
+    owner_profile = raw.get("owner_profile")
+    database_instance_id = raw.get("database_instance_id")
+    daemon_boot = raw.get("daemon_boot")
+    checkout_id = raw.get("checkout_id")
+    journal_id = raw.get("journal_id")
+    journal_kind = raw.get("journal_kind")
+    if (
+        not _is_hex64(physical_key)
+        or not _valid_binding(binding)
+        or _binding_physical_key(cast(dict[str, Any], binding)) != physical_key
+        or type(generation) is not int
+        or generation < 1
+        or state not in {"clean", "dirty", "attention"}
+        or not isinstance(owner_profile, str)
+        or not owner_profile
+        or not isinstance(database_instance_id, str)
+        or not database_instance_id
+        or not isinstance(daemon_boot, str)
+        or not daemon_boot
+        or (checkout_id is not None and not isinstance(checkout_id, str))
+        or (journal_id is not None and not isinstance(journal_id, str))
+        or (journal_kind is not None and not isinstance(journal_kind, str))
+        or (state == "clean" and (journal_id is not None or journal_kind is not None))
+    ):
+        raise recovery_error("authority marker is corrupt or unsupported")
+    assert isinstance(physical_key, str)
+    assert isinstance(binding, dict)
+    assert isinstance(state, str)
+    if version == MARKER_VERSION_LEGACY:
+        if contract != "claim_backed_v1" or any(k in raw for k in _V1_FORBIDDEN_KEYS):
+            raise recovery_error("legacy v1 authority marker is malformed")
+        return AuthorityMarker(
+            version=MARKER_VERSION_LEGACY,
+            physical_key=physical_key,
+            binding=binding,
+            generation=generation,
+            state=state,
+            execution_contract="claim_backed_v1",
+            regime="legacy",
+            regime_origin="legacy",
+            regime_generation=0,
+            owner_profile=owner_profile,
+            database_instance_id=database_instance_id,
+            daemon_boot=daemon_boot,
+            checkout_id=checkout_id,
+            journal_id=journal_id,
+            journal_kind=journal_kind,
+        )
+    if version == MARKER_VERSION_CUTOVER:
+        regime = raw.get("regime")
+        regime_generation = raw.get("regime_generation")
+        regime_checkpoint = raw.get("regime_checkpoint")
+        regime_intent_id = raw.get("regime_intent_id")
+        if (
+            regime not in {"transition", "workspace"}
+            or type(regime_generation) is not int
+            or regime_generation <= 0
+            or not isinstance(regime_checkpoint, str)
+            or len(regime_checkpoint) != 64
+            or not isinstance(regime_intent_id, str)
+            or not regime_intent_id
+            or contract
+            != ("workspace_v1" if regime == "workspace" else "transition_v1")
+            or any(k in raw for k in _V2_FORBIDDEN_KEYS)
+        ):
+            raise recovery_error("cutover v2 authority marker is malformed")
+        assert isinstance(regime, str)
+        return AuthorityMarker(
+            version=MARKER_VERSION_CUTOVER,
+            physical_key=physical_key,
+            binding=binding,
+            generation=generation,
+            state=state,
+            execution_contract=cast(str, contract),
+            regime=regime,
+            regime_origin="cutover",
+            regime_generation=regime_generation,
+            owner_profile=owner_profile,
+            database_instance_id=database_instance_id,
+            daemon_boot=daemon_boot,
+            checkout_id=checkout_id,
+            journal_id=journal_id,
+            journal_kind=journal_kind,
+            regime_intent_id=regime_intent_id,
+            regime_checkpoint=regime_checkpoint,
+        )
+    if version == MARKER_VERSION_FIRST_REGISTRATION:
+        regime = raw.get("regime")
+        regime_origin = raw.get("regime_origin")
+        regime_generation = raw.get("regime_generation")
+        first_registration_id = raw.get("first_registration_id")
+        decided_at = raw.get("decided_at")
+        decided_by_profile = raw.get("decided_by_profile")
+        decided_by_db = raw.get("decided_by_database_instance_id")
+        if (
+            set(raw.keys()) != _V3_MARKER_KEYS
+            or regime != "workspace"
+            or regime_origin != "first_registration"
+            or contract != "workspace_v1"
+            or type(regime_generation) is not int
+            or regime_generation <= 0
+            or not isinstance(first_registration_id, str)
+            or not (1 <= len(first_registration_id) <= 128)
+            or type(decided_at) is not int
+            or decided_at < 0
+            or not isinstance(decided_by_profile, str)
+            or not decided_by_profile
+            or not isinstance(decided_by_db, str)
+            or not decided_by_db
+        ):
+            raise recovery_error("first-registration v3 authority marker is malformed")
+        return AuthorityMarker(
+            version=MARKER_VERSION_FIRST_REGISTRATION,
+            physical_key=physical_key,
+            binding=binding,
+            generation=generation,
+            state=state,
+            execution_contract="workspace_v1",
+            regime="workspace",
+            regime_origin="first_registration",
+            regime_generation=regime_generation,
+            owner_profile=owner_profile,
+            database_instance_id=database_instance_id,
+            daemon_boot=daemon_boot,
+            checkout_id=checkout_id,
+            journal_id=journal_id,
+            journal_kind=journal_kind,
+            first_registration_id=first_registration_id,
+            decided_at=decided_at,
+            decided_by_profile=decided_by_profile,
+            decided_by_database_instance_id=decided_by_db,
+        )
+    raise recovery_error("authority marker version is unsupported")
+
+
+def build_first_registration_marker(
+    *,
+    physical_key: str,
+    binding: dict[str, Any],
+    generation: int,
+    state: str,
+    regime_generation: int,
+    first_registration_id: str,
+    decided_at: int,
+    decided_by_profile: str,
+    decided_by_database_instance_id: str,
+    owner_profile: str,
+    database_instance_id: str,
+    daemon_boot: str,
+    checkout_id: str | None = None,
+    journal_id: str | None = None,
+    journal_kind: str | None = None,
+) -> dict[str, Any]:
+    """Construct and validate an in-memory v3 first-registration marker payload.
+
+    This helper performs no filesystem writes; v3 writing is deferred to G7.
+    """
+    payload: dict[str, Any] = {
+        "version": MARKER_VERSION_FIRST_REGISTRATION,
+        "physical_key": physical_key,
+        "binding": binding,
+        "generation": generation,
+        "state": state,
+        "execution_contract": "workspace_v1",
+        "regime": "workspace",
+        "regime_origin": "first_registration",
+        "regime_generation": regime_generation,
+        "first_registration_id": first_registration_id,
+        "decided_at": decided_at,
+        "decided_by_profile": decided_by_profile,
+        "decided_by_database_instance_id": decided_by_database_instance_id,
+        "owner_profile": owner_profile,
+        "database_instance_id": database_instance_id,
+        "daemon_boot": daemon_boot,
+        "checkout_id": checkout_id,
+        "journal_id": journal_id,
+        "journal_kind": journal_kind,
+    }
+    parse_authority_marker(payload)
+    return payload
+
+
+def parse_provenance_record(
+    raw: dict[str, Any], *, expected_key: str | None = None
+) -> CheckoutProvenance:
+    """Validate and parse an account-wide per-physical-key provenance record."""
+    if not isinstance(raw, dict):
+        raise recovery_error("checkout provenance record is not an object")
+    version = raw.get("version")
+    physical_key = raw.get("physical_key")
+    binding = raw.get("binding")
+    ever_registered = raw.get("ever_registered")
+    regime = raw.get("regime")
+    regime_origin = raw.get("regime_origin")
+    regime_generation = raw.get("regime_generation")
+    marker_version = raw.get("marker_version")
+    first_registration_id = raw.get("first_registration_id")
+    cutover_intent_id = raw.get("cutover_intent_id")
+    first_seen_at = raw.get("first_seen_at")
+    first_profile = raw.get("first_profile")
+    first_db = raw.get("first_database_instance_id")
+    last_seen_at = raw.get("last_seen_at")
+    last_profile = raw.get("last_profile")
+    last_db = raw.get("last_database_instance_id")
+    last_known_path = raw.get("last_known_path")
+    known_paths = raw.get("known_paths")
+    last_marker_generation = raw.get("last_marker_generation")
+    marker_pruned = raw.get("marker_pruned")
+    pruned_at = raw.get("pruned_at")
+    pruned_by_profile = raw.get("pruned_by_profile")
+    pruned_by_db = raw.get("pruned_by_database_instance_id")
+    if (
+        version != PROVENANCE_VERSION
+        or not _is_hex64(physical_key)
+        or (expected_key is not None and physical_key != expected_key)
+        or not _valid_binding(binding)
+        or _binding_physical_key(cast(dict[str, Any], binding)) != physical_key
+        or ever_registered is not True
+        or regime not in {"legacy", "transition", "workspace"}
+        or regime_origin not in {"legacy", "cutover", "first_registration"}
+        or type(regime_generation) is not int
+        or regime_generation < 0
+        or (marker_version is not None and marker_version not in {1, 2, 3})
+        or (
+            first_registration_id is not None
+            and (
+                not isinstance(first_registration_id, str)
+                or not (1 <= len(first_registration_id) <= 128)
+            )
+        )
+        or (
+            cutover_intent_id is not None
+            and (not isinstance(cutover_intent_id, str) or not cutover_intent_id)
+        )
+        or type(first_seen_at) is not int
+        or first_seen_at < 0
+        or (
+            first_profile is not None
+            and (not isinstance(first_profile, str) or not first_profile)
+        )
+        or (first_db is not None and (not isinstance(first_db, str) or not first_db))
+        or type(last_seen_at) is not int
+        or last_seen_at < first_seen_at
+        or (
+            last_profile is not None
+            and (not isinstance(last_profile, str) or not last_profile)
+        )
+        or (last_db is not None and (not isinstance(last_db, str) or not last_db))
+        or (
+            last_known_path is not None
+            and (
+                not isinstance(last_known_path, str)
+                or not Path(last_known_path).is_absolute()
+            )
+        )
+        or not isinstance(known_paths, list)
+        or any(
+            not isinstance(item, str) or not Path(item).is_absolute()
+            for item in known_paths
+        )
+        or type(last_marker_generation) is not int
+        or last_marker_generation < 0
+        or not isinstance(marker_pruned, bool)
+        or (pruned_at is not None and (type(pruned_at) is not int or pruned_at < 0))
+        or (
+            pruned_by_profile is not None
+            and (not isinstance(pruned_by_profile, str) or not pruned_by_profile)
+        )
+        or (
+            pruned_by_db is not None
+            and (not isinstance(pruned_by_db, str) or not pruned_by_db)
+        )
+    ):
+        raise recovery_error("checkout provenance record is corrupt or unsupported")
+    if regime_origin == "legacy":
+        if (
+            regime != "legacy"
+            or regime_generation != 0
+            or marker_version not in {None, 1}
+            or first_registration_id is not None
+            or cutover_intent_id is not None
+        ):
+            raise recovery_error("legacy provenance record is inconsistent")
+    elif regime_origin == "cutover":
+        if (
+            regime not in {"transition", "workspace"}
+            or regime_generation <= 0
+            or marker_version not in {None, 2}
+            or first_registration_id is not None
+        ):
+            raise recovery_error("cutover provenance record is inconsistent")
+    else:
+        if (
+            regime != "workspace"
+            or regime_generation <= 0
+            or marker_version not in {None, 3}
+            or not first_registration_id
+            or cutover_intent_id is not None
+        ):
+            raise recovery_error("first-registration provenance record is inconsistent")
+    if marker_pruned and (
+        regime != "legacy" or pruned_at is None or pruned_by_profile is None
+    ):
+        raise recovery_error("pruned provenance record is inconsistent")
+    assert isinstance(physical_key, str)
+    assert isinstance(binding, dict)
+    assert isinstance(regime, str)
+    return CheckoutProvenance(
+        version=PROVENANCE_VERSION,
+        physical_key=physical_key,
+        binding=binding,
+        ever_registered=True,
+        regime=regime,
+        regime_origin=cast(RegimeOrigin, regime_origin),
+        regime_generation=regime_generation,
+        marker_version=marker_version,
+        first_registration_id=first_registration_id,
+        cutover_intent_id=cutover_intent_id,
+        first_seen_at=first_seen_at,
+        first_profile=first_profile,
+        first_database_instance_id=first_db,
+        last_seen_at=last_seen_at,
+        last_profile=last_profile,
+        last_database_instance_id=last_db,
+        last_known_path=last_known_path,
+        known_paths=tuple(known_paths),
+        last_marker_generation=last_marker_generation,
+        marker_pruned=marker_pruned,
+        pruned_at=pruned_at,
+        pruned_by_profile=pruned_by_profile,
+        pruned_by_database_instance_id=pruned_by_db,
+    )
+
+
+def _merge_provenance(
+    existing: CheckoutProvenance | None,
+    *,
+    physical_key: str,
+    binding: dict[str, Any],
+    regime: str,
+    regime_origin: RegimeOrigin,
+    regime_generation: int,
+    marker_version: int | None,
+    first_registration_id: str | None,
+    cutover_intent_id: str | None,
+    marker_generation: int,
+    profile: str | None,
+    database_instance_id: str | None,
+    checkout_path: str | None,
+    now: int,
+    marker_pruned: bool = False,
+    pruned_by_profile: str | None = None,
+    pruned_by_database_instance_id: str | None = None,
+) -> CheckoutProvenance:
+    if existing is not None:
+        if existing.physical_key != physical_key or existing.binding != binding:
+            raise recovery_error("checkout provenance binding does not match")
+        if _REGIME_RANKS[regime] < _REGIME_RANKS[existing.regime]:
+            raise recovery_error("checkout provenance regime cannot move backwards")
+        if (
+            (existing.regime_origin == "cutover" and regime_origin != "cutover")
+            or (
+                existing.regime_origin == "first_registration"
+                and regime_origin != "first_registration"
+            )
+            or (
+                existing.regime_origin == "legacy"
+                and regime_origin == "first_registration"
+            )
+        ):
+            raise recovery_error("checkout provenance origin contradicts prior history")
+        if regime_generation < existing.regime_generation:
+            raise recovery_error(
+                "checkout provenance regime generation cannot move backwards"
+            )
+        first_seen_at = existing.first_seen_at
+        first_profile = existing.first_profile or profile
+        first_db = existing.first_database_instance_id or database_instance_id
+        last_seen_at = max(existing.last_seen_at, now)
+        known_paths = _merge_paths(existing.known_paths, checkout_path)
+        last_known_path = (
+            checkout_path if checkout_path is not None else existing.last_known_path
+        )
+        last_marker_generation = max(existing.last_marker_generation, marker_generation)
+        effective_marker_version = (
+            marker_version if marker_version is not None else existing.marker_version
+        )
+        effective_cutover = (
+            cutover_intent_id
+            if cutover_intent_id is not None
+            else existing.cutover_intent_id
+        )
+        effective_first_reg = (
+            first_registration_id
+            if first_registration_id is not None
+            else existing.first_registration_id
+        )
+        pruned_at: int | None
+        if marker_pruned:
+            effective_pruned = True
+            pruned_at = now
+            eff_pruned_profile = pruned_by_profile
+            eff_pruned_db = pruned_by_database_instance_id
+        else:
+            effective_pruned = False
+            pruned_at = existing.pruned_at
+            eff_pruned_profile = existing.pruned_by_profile
+            eff_pruned_db = existing.pruned_by_database_instance_id
+    else:
+        first_seen_at = now
+        first_profile = profile
+        first_db = database_instance_id
+        last_seen_at = now
+        known_paths = _merge_paths((), checkout_path)
+        last_known_path = checkout_path
+        last_marker_generation = marker_generation
+        effective_marker_version = marker_version
+        effective_cutover = cutover_intent_id
+        effective_first_reg = first_registration_id
+        effective_pruned = marker_pruned
+        pruned_at = now if marker_pruned else None
+        eff_pruned_profile = pruned_by_profile if marker_pruned else None
+        eff_pruned_db = pruned_by_database_instance_id if marker_pruned else None
+    merged = CheckoutProvenance(
+        version=PROVENANCE_VERSION,
+        physical_key=physical_key,
+        binding=binding,
+        ever_registered=True,
+        regime=regime,
+        regime_origin=regime_origin,
+        regime_generation=regime_generation,
+        marker_version=effective_marker_version,
+        first_registration_id=effective_first_reg,
+        cutover_intent_id=effective_cutover,
+        first_seen_at=first_seen_at,
+        first_profile=first_profile,
+        first_database_instance_id=first_db,
+        last_seen_at=last_seen_at,
+        last_profile=profile or (existing.last_profile if existing else None),
+        last_database_instance_id=(
+            database_instance_id
+            or (existing.last_database_instance_id if existing else None)
+        ),
+        last_known_path=last_known_path,
+        known_paths=known_paths,
+        last_marker_generation=last_marker_generation,
+        marker_pruned=effective_pruned,
+        pruned_at=pruned_at,
+        pruned_by_profile=eff_pruned_profile,
+        pruned_by_database_instance_id=eff_pruned_db,
+    )
+    return parse_provenance_record(merged.to_dict(), expected_key=physical_key)
 
 
 def checkpoint_source_paths(
@@ -88,13 +819,32 @@ def check_shared_admission(root: Path) -> None:
     )
 
 
+def marker_origin(marker: dict[str, Any] | None) -> RegimeOrigin:
+    if marker is None or marker.get("version") == MARKER_VERSION_LEGACY:
+        return "legacy"
+    if marker.get("version") == MARKER_VERSION_CUTOVER:
+        return "cutover"
+    if marker.get("version") == MARKER_VERSION_FIRST_REGISTRATION:
+        return "first_registration"
+    raise recovery_error("authority marker version is unsupported")
+
+
 def _marker_regime(marker: dict[str, Any] | None) -> dict[str, Any]:
-    if marker is None or marker.get("version") == 1:
+    if marker is None or marker.get("version") == MARKER_VERSION_LEGACY:
         return {
             "regime": "legacy",
             "generation": 0,
             "intent_id": None,
             "checkpoint": None,
+        }
+    if marker.get("version") == MARKER_VERSION_FIRST_REGISTRATION:
+        return {
+            "regime": "workspace",
+            "generation": marker["regime_generation"],
+            "intent_id": None,
+            "checkpoint": None,
+            "regime_origin": "first_registration",
+            "first_registration_id": marker["first_registration_id"],
         }
     return {
         "regime": marker["regime"],
@@ -105,20 +855,11 @@ def _marker_regime(marker: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _supported_marker(marker: dict[str, Any]) -> bool:
-    if marker.get("version") == 1:
-        return marker.get("execution_contract") == "claim_backed_v1"
-    return (
-        marker.get("version") == 2
-        and marker.get("regime") in {"transition", "workspace"}
-        and type(marker.get("regime_generation")) is int
-        and marker["regime_generation"] > 0
-        and isinstance(marker.get("regime_checkpoint"), str)
-        and len(marker["regime_checkpoint"]) == 64
-        and isinstance(marker.get("regime_intent_id"), str)
-        and bool(marker["regime_intent_id"])
-        and marker.get("execution_contract")
-        == ("workspace_v1" if marker["regime"] == "workspace" else "transition_v1")
-    )
+    try:
+        parse_authority_marker(marker)
+    except LlmCoordError:
+        return False
+    return True
 
 
 def account_authority_root() -> Path:
@@ -522,6 +1263,7 @@ class PhysicalAuthority:
         socket: Path,
         *,
         root: Path | None = None,
+        profile_roots: Sequence[Path] | None = None,
     ) -> None:
         self.store, self.profile, self.boot_id, self.socket = (
             store,
@@ -531,6 +1273,7 @@ class PhysicalAuthority:
         )
         self._production_root = root is None
         self.root = account_authority_root() if root is None else root
+        self._profile_roots: tuple[Path, ...] = tuple(profile_roots or ())
         self.installation = InstallationIdentity(store)
         self._lock = threading.RLock()
         # Observers run inside SQLite writer transactions. Never access SQLite
@@ -543,6 +1286,12 @@ class PhysicalAuthority:
 
     def _directory(self, key: str) -> Path:
         return self.root / "checkouts" / key
+
+    def _provenance_path(self, key: str) -> Path:
+        return self.root / "provenance" / f"{key}.json"
+
+    def _inventory_profile_path(self, instance_id: str) -> Path:
+        return self.root / "inventory" / "profiles" / f"{instance_id}.json"
 
     def _prepare_root(self) -> None:
         private_directory(self.root)
@@ -563,8 +1312,26 @@ class PhysicalAuthority:
             ),
             self.root / "checkouts",
             self.root / "git-stores",
+            self.root / "provenance",
+            self.root / "inventory",
+            self.root / "inventory" / "profiles",
         ):
             private_directory(ancestor)
+
+    def _validate_root_readonly(self) -> None:
+        validate_private_directory_readonly(self.root)
+        filesystem = _filesystem(self.root)
+        if filesystem not in SUPPORTED_FILESYSTEMS:
+            raise recovery_error(
+                "authority requires a verified supported local filesystem; "
+                f"detected {filesystem!r}; supported: "
+                + ", ".join(sorted(SUPPORTED_FILESYSTEMS)),
+                filesystem=filesystem,
+                supported_filesystems=sorted(SUPPORTED_FILESYSTEMS),
+            )
+        if self._production_root:
+            for ancestor in (self.root.parent, self.root.parent.parent):
+                validate_private_directory_readonly(ancestor)
 
     @staticmethod
     def _record_lock(path: Path, *, create: bool = True) -> int:
@@ -688,7 +1455,10 @@ class PhysicalAuthority:
                             ):
                                 item["reason"] = "recovery_required"
                                 continue
-                            if marker["version"] == 2:
+                            if marker["version"] in {
+                                MARKER_VERSION_CUTOVER,
+                                MARKER_VERSION_FIRST_REGISTRATION,
+                            }:
                                 # A missing diagnostic path may only mean the
                                 # checkout moved. Its physical key can reappear;
                                 # retaining this fence prevents a fresh profile
@@ -696,45 +1466,10 @@ class PhysicalAuthority:
                                 item["reason"] = "regime_tombstone"
                                 continue
                             binding = marker["binding"]
-                            if (
-                                binding.get("version") != 1
-                                or binding.get("object_format")
-                                not in {"sha1", "sha256"}
-                                or any(
-                                    not isinstance(binding.get(name), dict)
-                                    or any(
-                                        type(binding[name].get(field)) is not int
-                                        or binding[name][field] < 0
-                                        for field in (
-                                            "dev",
-                                            "ino",
-                                            "birth_ns",
-                                            "generation",
-                                        )
-                                    )
-                                    for name in ("root", "admin", "common")
-                                )
-                            ):
+                            if not _valid_binding(binding):
                                 item["reason"] = "unverified_binding"
                                 continue
-                            try:
-                                binding_key = hashlib.sha256(
-                                    encode(
-                                        {
-                                            key: marker["binding"][key]
-                                            for key in (
-                                                "version",
-                                                "root",
-                                                "admin",
-                                                "object_format",
-                                            )
-                                        }
-                                    )
-                                ).hexdigest()
-                            except (KeyError, TypeError):
-                                item["reason"] = "unverified_binding"
-                                continue
-                            if binding_key != directory.name:
+                            if _binding_physical_key(binding) != directory.name:
                                 item["reason"] = "unverified_binding"
                                 continue
                             recorded = owner.get("checkout_path")
@@ -786,6 +1521,34 @@ class PhysicalAuthority:
                                 else "stale_checkout"
                             )
                             if prune and apply:
+                                # Record durable registration provenance before
+                                # retiring the checkout record so a later move
+                                # or profile switch can never classify this
+                                # physical key as new (ADR 0011).
+                                self._record_provenance_on_disk(
+                                    physical_key=directory.name,
+                                    binding=binding,
+                                    regime="legacy",
+                                    regime_origin="legacy",
+                                    regime_generation=0,
+                                    marker_version=MARKER_VERSION_LEGACY,
+                                    first_registration_id=None,
+                                    cutover_intent_id=None,
+                                    marker_generation=int(marker["generation"]),
+                                    profile=str(marker["owner_profile"]),
+                                    database_instance_id=str(
+                                        marker["database_instance_id"]
+                                    ),
+                                    checkout_path=(
+                                        recorded if isinstance(recorded, str) else None
+                                    ),
+                                    now=time.time_ns() // 1_000_000,
+                                    marker_pruned=True,
+                                    pruned_by_profile=self.profile,
+                                    pruned_by_database_instance_id=(
+                                        str(instance) if instance is not None else None
+                                    ),
+                                )
                                 # The maintenance barrier prevents a contender
                                 # opening this inode while it is retired. Never
                                 # unlink a live/dirty lock to regain ownership.
@@ -1012,6 +1775,11 @@ class PhysicalAuthority:
         owner = pin.owner
         with self._lock:
             self._validate(owner)
+            if owner.marker.get("version") == MARKER_VERSION_FIRST_REGISTRATION:
+                raise recovery_error(
+                    "first-registration workspace checkout cannot be converted by "
+                    "cutover"
+                )
             current = _marker_regime(owner.marker)
             if (
                 regime not in {"transition", "workspace"}
@@ -1052,6 +1820,171 @@ class PhysicalAuthority:
                 },
             )
 
+    def _record_provenance_on_disk(
+        self,
+        *,
+        physical_key: str,
+        binding: dict[str, Any],
+        regime: str,
+        regime_origin: RegimeOrigin,
+        regime_generation: int,
+        marker_version: int | None,
+        first_registration_id: str | None,
+        cutover_intent_id: str | None,
+        marker_generation: int,
+        profile: str | None,
+        database_instance_id: str | None,
+        checkout_path: str | None,
+        now: int,
+        marker_pruned: bool = False,
+        pruned_by_profile: str | None = None,
+        pruned_by_database_instance_id: str | None = None,
+    ) -> CheckoutProvenance:
+        path = self._provenance_path(physical_key)
+        existing_raw = private_read(path)
+        existing = (
+            parse_provenance_record(existing_raw, expected_key=physical_key)
+            if existing_raw is not None
+            else None
+        )
+        merged = _merge_provenance(
+            existing,
+            physical_key=physical_key,
+            binding=binding,
+            regime=regime,
+            regime_origin=regime_origin,
+            regime_generation=regime_generation,
+            marker_version=marker_version,
+            first_registration_id=first_registration_id,
+            cutover_intent_id=cutover_intent_id,
+            marker_generation=marker_generation,
+            profile=profile,
+            database_instance_id=database_instance_id,
+            checkout_path=checkout_path,
+            now=now,
+            marker_pruned=marker_pruned,
+            pruned_by_profile=pruned_by_profile,
+            pruned_by_database_instance_id=pruned_by_database_instance_id,
+        )
+        private_write(path, merged.to_dict())
+        return merged
+
+    @staticmethod
+    def _record_provenance_local(
+        connection: sqlite3.Connection, provenance: CheckoutProvenance
+    ) -> None:
+        has_table = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_schema "
+                "WHERE type='table' AND name='checkout_registration_provenance'"
+            ).fetchone()
+            is not None
+        )
+        if not has_table:
+            return
+        existing = connection.execute(
+            "SELECT * FROM checkout_registration_provenance WHERE physical_key=?",
+            (provenance.physical_key,),
+        ).fetchone()
+        binding_json = encode(provenance.binding).decode()
+        if existing is None:
+            connection.execute(
+                "INSERT INTO checkout_registration_provenance("
+                "physical_key,binding_json,ever_registered,regime,regime_origin,"
+                "regime_generation,marker_version,first_registration_id,"
+                "cutover_intent_id,last_known_path,known_paths_json,"
+                "first_seen_at,last_seen_at) VALUES (?,?,1,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    provenance.physical_key,
+                    binding_json,
+                    provenance.regime,
+                    provenance.regime_origin,
+                    provenance.regime_generation,
+                    provenance.marker_version,
+                    provenance.first_registration_id,
+                    provenance.cutover_intent_id,
+                    provenance.last_known_path,
+                    json.dumps(list(provenance.known_paths), separators=(",", ":")),
+                    provenance.first_seen_at,
+                    provenance.last_seen_at,
+                ),
+            )
+            return
+        # Merge monotonically so a pending local cutover row never regresses
+        # while the physical marker is still at v1.
+        old_regime = str(existing["regime"])
+        old_origin = cast(RegimeOrigin, str(existing["regime_origin"]))
+        old_gen = int(existing["regime_generation"])
+        if _REGIME_RANKS[provenance.regime] > _REGIME_RANKS[old_regime] or (
+            provenance.regime == old_regime and provenance.regime_generation >= old_gen
+        ):
+            eff_regime = provenance.regime
+            eff_origin = (
+                old_origin
+                if old_origin in {"cutover", "first_registration"}
+                else provenance.regime_origin
+            )
+            eff_gen = max(old_gen, provenance.regime_generation)
+            eff_marker_version = (
+                provenance.marker_version
+                if provenance.marker_version is not None
+                else existing["marker_version"]
+            )
+            eff_first_reg = (
+                provenance.first_registration_id
+                if provenance.first_registration_id is not None
+                else existing["first_registration_id"]
+            )
+            eff_cutover = (
+                provenance.cutover_intent_id
+                if provenance.cutover_intent_id is not None
+                else existing["cutover_intent_id"]
+            )
+        else:
+            eff_regime = old_regime
+            eff_origin = old_origin
+            eff_gen = old_gen
+            eff_marker_version = existing["marker_version"]
+            eff_first_reg = existing["first_registration_id"]
+            eff_cutover = existing["cutover_intent_id"]
+        try:
+            old_paths_raw = json.loads(existing["known_paths_json"])
+            old_paths = (
+                [p for p in old_paths_raw if isinstance(p, str)]
+                if isinstance(old_paths_raw, list)
+                else []
+            )
+        except ValueError:
+            old_paths = []
+        merged_paths = _merge_paths(
+            [*old_paths, *provenance.known_paths], provenance.last_known_path
+        )
+        eff_first_seen = min(int(existing["first_seen_at"]), provenance.first_seen_at)
+        eff_last_seen = max(
+            eff_first_seen, int(existing["last_seen_at"]), provenance.last_seen_at
+        )
+        connection.execute(
+            "UPDATE checkout_registration_provenance SET "
+            "binding_json=?,regime=?,regime_origin=?,regime_generation=?,"
+            "marker_version=?,first_registration_id=?,cutover_intent_id=?,"
+            "last_known_path=?,known_paths_json=?,first_seen_at=?,last_seen_at=? "
+            "WHERE physical_key=?",
+            (
+                binding_json,
+                eff_regime,
+                eff_origin,
+                eff_gen,
+                eff_marker_version,
+                eff_first_reg,
+                eff_cutover,
+                provenance.last_known_path or existing["last_known_path"],
+                json.dumps(list(merged_paths), separators=(",", ":")),
+                eff_first_seen,
+                eff_last_seen,
+                provenance.physical_key,
+            ),
+        )
+
     def _write_marker(
         self,
         owner: _Owned,
@@ -1062,6 +1995,13 @@ class PhysicalAuthority:
         regime_update: dict[str, Any] | None = None,
     ) -> None:
         with self._lock:
+            if owner.marker.get("version") == MARKER_VERSION_FIRST_REGISTRATION or (
+                regime_update is not None
+                and regime_update.get("regime_origin") == "first_registration"
+            ):
+                raise recovery_error(
+                    "first-registration v3 markers are not written by this release"
+                )
             regime = (
                 {
                     key: owner.marker[key]
@@ -1072,13 +2012,13 @@ class PhysicalAuthority:
                         "regime_intent_id",
                     )
                 }
-                if owner.marker.get("version") == 2
+                if owner.marker.get("version") == MARKER_VERSION_CUTOVER
                 else {}
             )
             if regime_update is not None:
                 regime.update(regime_update)
             marker = {
-                "version": 2 if regime else 1,
+                "version": MARKER_VERSION_CUTOVER if regime else MARKER_VERSION_LEGACY,
                 "physical_key": owner.physical.key,
                 "binding": owner.physical.binding,
                 "generation": int(owner.marker.get("generation", 0)) + 1,
@@ -1098,7 +2038,25 @@ class PhysicalAuthority:
                 "journal_id": journal_id,
                 "journal_kind": journal_kind,
             }
+            parsed = parse_authority_marker(marker)
+            now = time.time_ns() // 1_000_000
             with self._observation_lock:
+                provenance = self._record_provenance_on_disk(
+                    physical_key=owner.physical.key,
+                    binding=owner.physical.binding,
+                    regime=parsed.regime,
+                    regime_origin=parsed.regime_origin,
+                    regime_generation=parsed.regime_generation,
+                    marker_version=parsed.version,
+                    first_registration_id=parsed.first_registration_id,
+                    cutover_intent_id=parsed.regime_intent_id,
+                    marker_generation=parsed.generation,
+                    profile=self.profile,
+                    database_instance_id=parsed.database_instance_id,
+                    checkout_path=str(owner.physical.root),
+                    now=now,
+                    marker_pruned=False,
+                )
                 private_write(
                     self._directory(owner.physical.key) / "marker.json", marker
                 )
@@ -1109,6 +2067,7 @@ class PhysicalAuthority:
                     "physical_key=?",
                     (marker["generation"], owner.physical.key),
                 )
+                self._record_provenance_local(connection, provenance)
 
     def acquire(
         self, root: Path, *, recovery: bool = False, activity: bool = True
@@ -1285,6 +2244,14 @@ class PhysicalAuthority:
                                 owner_profile=self.profile,
                                 journal_locator=marker.get("journal_id"),
                             )
+                    if (
+                        marker is not None
+                        and marker.get("version") == MARKER_VERSION_FIRST_REGISTRATION
+                    ):
+                        raise recovery_error(
+                            "first-registration v3 markers are not writable by "
+                            "this release"
+                        )
                     owner = _Owned(
                         physical,
                         descriptor,
@@ -1752,6 +2719,7 @@ class PhysicalAuthority:
             return {
                 "state": state,
                 "physical_key": physical.key,
+                "regime_origin": marker_origin(marker),
                 **_marker_regime(marker),
                 "execution_contract": marker.get("execution_contract")
                 if marker
@@ -1784,6 +2752,1694 @@ class PhysicalAuthority:
         finally:
             if physical is not None:
                 physical.close()
+
+    def provenance_by_key(self, physical_key: str) -> CheckoutProvenance | None:
+        """Read-only lookup of durable account-wide provenance for a physical key."""
+        if not _is_hex64(physical_key):
+            raise recovery_error("physical checkout key is invalid")
+        if not self.root.exists():
+            return None
+        self._validate_root_readonly()
+        prov_dir = self.root / "provenance"
+        if not prov_dir.exists():
+            return None
+        validate_private_directory_readonly(prov_dir)
+        raw = private_read(self._provenance_path(physical_key))
+        if raw is None:
+            return None
+        return parse_provenance_record(raw, expected_key=physical_key)
+
+    def provenance(self, root: Path | str) -> CheckoutProvenance | None:
+        """Read-only lookup of durable account-wide provenance for a checkout."""
+        physical = PhysicalCheckout.inspect(Path(root))
+        try:
+            record = self.provenance_by_key(physical.key)
+            if record is not None and record.binding != physical.binding:
+                raise recovery_error("checkout provenance binding does not match")
+            return record
+        finally:
+            physical.close()
+
+    def _effective_profile_roots(
+        self, profile_roots: Sequence[Path] | None = None
+    ) -> tuple[Path, ...]:
+        candidates: list[Path] = []
+        if self._production_root:
+            candidates.append(
+                Path(pwd.getpwuid(os.geteuid()).pw_dir)
+                / ".local"
+                / "share"
+                / "llm-coord"
+                / "profiles"
+            )
+        store_path = self.store.path
+        if (
+            store_path.name == "control.sqlite3"
+            and store_path.parent.parent.name == "profiles"
+            and store_path.parent.parent.parent.name == "llm-coord"
+        ):
+            candidates.append(store_path.parent.parent)
+        for extra in self._profile_roots:
+            candidates.append(extra)
+        if profile_roots is not None:
+            for extra in profile_roots:
+                candidates.append(extra)
+        seen: set[Path] = set()
+        result: list[Path] = []
+        for candidate in candidates:
+            normalized = candidate.absolute()
+            if normalized not in seen:
+                seen.add(normalized)
+                result.append(normalized)
+        return tuple(result)
+
+    @staticmethod
+    def _parse_profile_inventory_snapshot(
+        raw: dict[str, Any], *, expected_id: str
+    ) -> dict[str, Any]:
+        if (
+            raw.get("version") != INVENTORY_VERSION
+            or not isinstance(raw.get("profile"), str)
+            or not raw["profile"]
+            or raw.get("database_instance_id") != expected_id
+            or not expected_id
+            or type(raw.get("schema_version")) is not int
+            or raw["schema_version"] < 0
+            or type(raw.get("updated_at")) is not int
+            or raw["updated_at"] < 0
+            or not isinstance(raw.get("known_checkouts"), dict)
+            or not isinstance(raw.get("unresolved_registrations"), list)
+        ):
+            raise recovery_error("profile inventory snapshot is corrupt or unsupported")
+        known_out: dict[str, dict[str, Any]] = {}
+        for key, item in raw["known_checkouts"].items():
+            if (
+                not _is_hex64(key)
+                or not isinstance(item, dict)
+                or item.get("physical_key") != key
+                or item.get("regime") not in {"legacy", "transition", "workspace"}
+                or item.get("regime_origin")
+                not in {"legacy", "cutover", "first_registration"}
+                or type(item.get("regime_generation")) is not int
+                or item["regime_generation"] < 0
+                or not isinstance(item.get("bound"), bool)
+                or not isinstance(item.get("recorded_paths"), list)
+                or any(not isinstance(p, str) for p in item["recorded_paths"])
+                or not isinstance(item.get("sources"), list)
+                or any(not isinstance(s, str) for s in item["sources"])
+            ):
+                raise recovery_error("profile inventory checkout entry is malformed")
+            known_out[key] = {
+                "physical_key": key,
+                "regime": item["regime"],
+                "regime_origin": item["regime_origin"],
+                "regime_generation": item["regime_generation"],
+                "bound": item["bound"],
+                "recorded_paths": sorted(set(item["recorded_paths"])),
+                "sources": sorted(set(item["sources"])),
+            }
+        unresolved_out: list[dict[str, Any]] = []
+        for entry in raw["unresolved_registrations"]:
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("canonical_path"), str)
+                or not isinstance(entry.get("reason"), str)
+                or (
+                    entry.get("git_common_dir") is not None
+                    and not isinstance(entry["git_common_dir"], str)
+                )
+                or (
+                    entry.get("repo_key") is not None
+                    and not isinstance(entry["repo_key"], str)
+                )
+                or not isinstance(entry.get("sources"), list)
+                or any(not isinstance(s, str) for s in entry["sources"])
+            ):
+                raise recovery_error("profile inventory unresolved entry is malformed")
+            unresolved_out.append(
+                {
+                    "profile": raw["profile"],
+                    "database_instance_id": raw["database_instance_id"],
+                    "canonical_path": entry["canonical_path"],
+                    "git_common_dir": entry.get("git_common_dir"),
+                    "repo_key": entry.get("repo_key"),
+                    "reason": entry["reason"],
+                    "sources": sorted(set(entry["sources"])),
+                }
+            )
+        return {
+            "version": INVENTORY_VERSION,
+            "profile": raw["profile"],
+            "database_instance_id": raw["database_instance_id"],
+            "schema_version": raw["schema_version"],
+            "updated_at": raw["updated_at"],
+            "known_checkouts": known_out,
+            "unresolved_registrations": unresolved_out,
+        }
+
+    @staticmethod
+    def _extract_store_registration_inventory(
+        connection: sqlite3.Connection,
+        *,
+        profile_name: str,
+        database_instance_id: str | None,
+        prior_snapshot: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Extract registration keys and unresolved paths without conversations."""
+        tables = {
+            str(row["name"])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_schema WHERE type='table'"
+            )
+        }
+        if "repositories" not in tables and "schema_migrations" not in tables:
+            raise recovery_error("profile database does not contain a Loupe schema")
+        schema_version = 0
+        if "schema_migrations" in tables:
+            ver_row = connection.execute(
+                "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"
+            ).fetchone()
+            if ver_row is not None:
+                schema_version = int(ver_row["version"])
+        instance_id = database_instance_id
+        if instance_id is None and "authority_installation" in tables:
+            inst_row = connection.execute(
+                "SELECT database_instance_id FROM authority_installation "
+                "WHERE singleton=1"
+            ).fetchone()
+            if inst_row is not None:
+                instance_id = str(inst_row["database_instance_id"])
+
+        known: dict[str, dict[str, Any]] = {}
+        bound_paths: dict[str, set[str]] = {}
+
+        def index_bound_path(raw_path: str | None, pk: str) -> None:
+            if not raw_path:
+                return
+            bound_paths.setdefault(raw_path, set()).add(pk)
+            try:
+                resolved = str(Path(raw_path).resolve(strict=True))
+            except OSError:
+                return
+            bound_paths.setdefault(resolved, set()).add(pk)
+
+        def note(
+            pk: str,
+            *,
+            path: str | None = None,
+            regime: str = "legacy",
+            regime_origin: RegimeOrigin = "legacy",
+            regime_generation: int = 0,
+            bound: bool = False,
+            source: str,
+            index_path: bool = False,
+        ) -> None:
+            if not _is_hex64(pk):
+                return
+            entry = known.get(pk)
+            if entry is None:
+                entry = {
+                    "physical_key": pk,
+                    "regime": regime,
+                    "regime_origin": regime_origin,
+                    "regime_generation": regime_generation,
+                    "bound": bound,
+                    "recorded_paths": set(),
+                    "sources": set(),
+                }
+                known[pk] = entry
+            else:
+                if _REGIME_RANKS[regime] > _REGIME_RANKS[entry["regime"]]:
+                    entry["regime"] = regime
+                if entry["regime_origin"] == "legacy" and regime_origin != "legacy":
+                    entry["regime_origin"] = regime_origin
+                entry["regime_generation"] = max(
+                    entry["regime_generation"], regime_generation
+                )
+                entry["bound"] = entry["bound"] or bound
+            if path:
+                entry["recorded_paths"].add(path)
+                if index_path:
+                    index_bound_path(path, pk)
+            entry["sources"].add(source)
+
+        checkout_paths: dict[str, str] = {}
+        registrations: dict[tuple[str, str, str], set[str]] = {}
+
+        if "checkouts" in tables:
+            for row in connection.execute(
+                "SELECT checkout_id, repo_key, canonical_path, git_common_dir "
+                "FROM checkouts"
+            ):
+                cpath = str(row["canonical_path"])
+                checkout_paths[str(row["checkout_id"])] = cpath
+                registrations.setdefault(
+                    (cpath, str(row["git_common_dir"]), str(row["repo_key"])), set()
+                ).add("checkouts")
+
+        if "authority_checkouts" in tables:
+            for row in connection.execute(
+                "SELECT physical_key, checkout_id FROM authority_checkouts"
+            ):
+                cid = row["checkout_id"]
+                bound_path = checkout_paths.get(str(cid)) if cid is not None else None
+                note(
+                    str(row["physical_key"]),
+                    path=bound_path,
+                    bound=True,
+                    source="authority_checkouts",
+                    index_path=True,
+                )
+
+        if "checkout_regimes" in tables:
+            if schema_version >= 36:
+                rows = connection.execute(
+                    "SELECT physical_key, canonical_path, regime, generation, "
+                    "regime_origin FROM checkout_regimes"
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT physical_key, canonical_path, regime, generation "
+                    "FROM checkout_regimes"
+                ).fetchall()
+            for row in rows:
+                reg = str(row["regime"])
+                gen = int(row["generation"])
+                if schema_version >= 36:
+                    origin = cast(RegimeOrigin, str(row["regime_origin"]))
+                else:
+                    origin = (
+                        "cutover" if reg in {"transition", "workspace"} else "legacy"
+                    )
+                note(
+                    str(row["physical_key"]),
+                    path=str(row["canonical_path"]),
+                    regime=reg,
+                    regime_origin=origin,
+                    regime_generation=gen,
+                    bound=True,
+                    source="checkout_regimes",
+                    index_path=True,
+                )
+
+        if "checkout_registration_provenance" in tables:
+            for row in connection.execute(
+                "SELECT physical_key, regime, regime_origin, regime_generation, "
+                "last_known_path, known_paths_json "
+                "FROM checkout_registration_provenance"
+            ):
+                pk = str(row["physical_key"])
+                reg = str(row["regime"])
+                origin = cast(RegimeOrigin, str(row["regime_origin"]))
+                gen = int(row["regime_generation"])
+                last_path = (
+                    str(row["last_known_path"])
+                    if row["last_known_path"] is not None
+                    else None
+                )
+                note(
+                    pk,
+                    path=last_path,
+                    regime=reg,
+                    regime_origin=origin,
+                    regime_generation=gen,
+                    bound=False,
+                    source="checkout_registration_provenance",
+                    index_path=True,
+                )
+                try:
+                    raw_paths = json.loads(row["known_paths_json"])
+                except ValueError:
+                    raw_paths = []
+                if isinstance(raw_paths, list):
+                    for item in raw_paths:
+                        if isinstance(item, str) and item:
+                            note(
+                                pk,
+                                path=item,
+                                regime=reg,
+                                regime_origin=origin,
+                                regime_generation=gen,
+                                bound=False,
+                                source="checkout_registration_provenance",
+                                index_path=True,
+                            )
+
+        if "legacy_claim_bindings" in tables:
+            for row in connection.execute(
+                "SELECT physical_key, canonical_path FROM legacy_claim_bindings"
+            ):
+                note(
+                    str(row["physical_key"]),
+                    path=str(row["canonical_path"]),
+                    bound=True,
+                    source="legacy_claim_bindings",
+                    index_path=True,
+                )
+
+        if "authority_journals" in tables:
+            for row in connection.execute(
+                "SELECT DISTINCT physical_key FROM authority_journals"
+            ):
+                note(str(row["physical_key"]), bound=True, source="authority_journals")
+
+        if prior_snapshot is not None:
+            for pk, item in prior_snapshot["known_checkouts"].items():
+                paths = item["recorded_paths"] or [None]
+                for item_path in paths:
+                    note(
+                        pk,
+                        path=item_path,
+                        regime=item["regime"],
+                        regime_origin=item["regime_origin"],
+                        regime_generation=item["regime_generation"],
+                        bound=False,
+                        source="published_inventory",
+                        index_path=True,
+                    )
+
+        if "repositories" in tables:
+            for row in connection.execute(
+                "SELECT repo_key, main_worktree_path, git_common_dir FROM repositories"
+            ):
+                registrations.setdefault(
+                    (
+                        str(row["main_worktree_path"]),
+                        str(row["git_common_dir"]),
+                        str(row["repo_key"]),
+                    ),
+                    set(),
+                ).add("repositories")
+
+        if "repository_registration_provenance" in tables:
+            for row in connection.execute(
+                "SELECT repo_key, canonical_path, git_common_dir "
+                "FROM repository_registration_provenance"
+            ):
+                registrations.setdefault(
+                    (
+                        str(row["canonical_path"]),
+                        str(row["git_common_dir"]),
+                        str(row["repo_key"]),
+                    ),
+                    set(),
+                ).add("repository_registration_provenance")
+
+        unresolved: list[dict[str, Any]] = []
+        for (cpath, git_common_dir, repo_key), sources in sorted(registrations.items()):
+            matched_keys = set(bound_paths.get(cpath, ()))
+            if not matched_keys:
+                try:
+                    resolved = str(Path(cpath).resolve(strict=True))
+                except OSError:
+                    resolved = None
+                if resolved is not None:
+                    matched_keys = set(bound_paths.get(resolved, ()))
+            if matched_keys:
+                for pk in sorted(matched_keys):
+                    for src in sorted(sources):
+                        note(pk, path=cpath, source=src)
+                continue
+            try:
+                inspected = PhysicalCheckout.inspect(Path(cpath))
+            except (LlmCoordError, OSError) as exc:
+                if isinstance(exc, FileNotFoundError) or isinstance(
+                    exc.__cause__, FileNotFoundError
+                ):
+                    reason = "path_missing"
+                elif (
+                    isinstance(exc, LlmCoordError)
+                    and exc.details is not None
+                    and "filesystem" in exc.details
+                ):
+                    reason = "unsafe_filesystem"
+                else:
+                    reason = "identity_unverified"
+                unresolved.append(
+                    {
+                        "profile": profile_name,
+                        "database_instance_id": instance_id,
+                        "canonical_path": cpath,
+                        "git_common_dir": git_common_dir,
+                        "repo_key": repo_key,
+                        "reason": reason,
+                        "sources": sorted(sources),
+                    }
+                )
+            else:
+                try:
+                    resolved_root = str(inspected.root)
+                    for src in sorted(sources):
+                        note(
+                            inspected.key,
+                            path=cpath,
+                            source=src,
+                            index_path=True,
+                        )
+                    note(
+                        inspected.key,
+                        path=resolved_root,
+                        source="registration_path",
+                        index_path=True,
+                    )
+                finally:
+                    inspected.close()
+
+        serialized_known = {
+            pk: {
+                "physical_key": pk,
+                "regime": entry["regime"],
+                "regime_origin": entry["regime_origin"],
+                "regime_generation": entry["regime_generation"],
+                "bound": entry["bound"],
+                "recorded_paths": sorted(entry["recorded_paths"]),
+                "sources": sorted(entry["sources"]),
+            }
+            for pk, entry in sorted(known.items())
+        }
+        return {
+            "version": INVENTORY_VERSION,
+            "profile": profile_name,
+            "database_instance_id": instance_id,
+            "schema_version": schema_version,
+            "updated_at": time.time_ns() // 1_000_000,
+            "known_checkouts": serialized_known,
+            "unresolved_registrations": unresolved,
+        }
+
+    @classmethod
+    def _scan_peer_database(
+        cls,
+        db_path: Path,
+        *,
+        profile_name: str,
+        snapshots_by_instance: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Open a peer profile DB strictly read-only with a table authorizer."""
+        validate_peer_database(db_path)
+        uri = "file:" + urllib.parse.quote(str(db_path), safe="/") + "?mode=ro"
+        connection = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.set_authorizer(_peer_db_authorizer)
+            # Determine instance_id first (if present) so prior published
+            # resolutions for this installation remain preserved monotonically.
+            peer_instance: str | None = None
+            has_inst = (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_schema "
+                    "WHERE type='table' AND name='authority_installation'"
+                ).fetchone()
+                is not None
+            )
+            if has_inst:
+                inst_row = connection.execute(
+                    "SELECT database_instance_id FROM authority_installation "
+                    "WHERE singleton=1"
+                ).fetchone()
+                if inst_row is not None:
+                    peer_instance = str(inst_row["database_instance_id"])
+            prior = (
+                snapshots_by_instance.get(peer_instance)
+                if peer_instance is not None
+                else None
+            )
+            return cls._extract_store_registration_inventory(
+                connection,
+                profile_name=profile_name,
+                database_instance_id=peer_instance,
+                prior_snapshot=prior,
+            )
+        finally:
+            connection.close()
+
+    def publish_inventory(self) -> dict[str, Any]:
+        """Publish this profile's registration inventory to the account authority root.
+
+        Only registration and authority metadata tables are read; conversations,
+        sessions, prompts and file contents are never included.
+        """
+        with self._lock:
+            self._prepare_root()
+            instance = self.installation.validate()
+            with self._maintenance():
+                path = self._inventory_profile_path(instance)
+                prior_raw = private_read(path, max_bytes=INVENTORY_MAX_BYTES)
+                prior = (
+                    self._parse_profile_inventory_snapshot(
+                        prior_raw, expected_id=instance
+                    )
+                    if prior_raw is not None
+                    else None
+                )
+                with self.store.connection() as connection:
+                    snapshot = self._extract_store_registration_inventory(
+                        connection,
+                        profile_name=self.profile,
+                        database_instance_id=instance,
+                        prior_snapshot=prior,
+                    )
+                private_write(path, snapshot)
+                return snapshot
+
+    def legacy_inventory(
+        self, *, profile_roots: Sequence[Path] | None = None
+    ) -> dict[str, Any]:
+        """Build a read-only account-wide inventory of known legacy physical keys.
+
+        Combines account-wide provenance records, live markers, published
+        participating-profile snapshots, this profile's registration tables, and
+        read-only authorizer-guarded scans of discovered peer profiles. Never
+        reads private conversations and never creates or modifies files.
+        """
+        known_checkouts: dict[str, dict[str, Any]] = {}
+        unresolved: list[dict[str, Any]] = []
+        profiles_summary: list[dict[str, Any]] = []
+        issues: list[dict[str, Any]] = []
+        snapshots_by_instance: dict[str, dict[str, Any]] = {}
+
+        def merge_known(
+            pk: str,
+            *,
+            regime: str = "legacy",
+            regime_origin: RegimeOrigin = "legacy",
+            regime_generation: int = 0,
+            bound: bool = False,
+            paths: Sequence[str] = (),
+            sources: Sequence[str] = (),
+            profile: str | None = None,
+            marker_version: int | None = None,
+            marker_pruned: bool = False,
+            marker_missing: bool = False,
+            corrupt_marker: bool = False,
+        ) -> None:
+            entry = known_checkouts.get(pk)
+            if entry is None:
+                entry = {
+                    "physical_key": pk,
+                    "regime": regime,
+                    "regime_origin": regime_origin,
+                    "regime_generation": regime_generation,
+                    "bound": bound,
+                    "recorded_paths": set(),
+                    "sources": set(),
+                    "profiles": set(),
+                    "marker_version": marker_version,
+                    "marker_pruned": marker_pruned,
+                    "marker_missing": marker_missing,
+                    "corrupt_marker": corrupt_marker,
+                }
+                known_checkouts[pk] = entry
+            else:
+                if _REGIME_RANKS[regime] > _REGIME_RANKS[entry["regime"]]:
+                    entry["regime"] = regime
+                if entry["regime_origin"] == "legacy" and regime_origin != "legacy":
+                    entry["regime_origin"] = regime_origin
+                entry["regime_generation"] = max(
+                    entry["regime_generation"], regime_generation
+                )
+                entry["bound"] = entry["bound"] or bound
+                if marker_version is not None:
+                    entry["marker_version"] = marker_version
+                entry["marker_pruned"] = entry["marker_pruned"] or marker_pruned
+                entry["marker_missing"] = entry["marker_missing"] or marker_missing
+                entry["corrupt_marker"] = entry["corrupt_marker"] or corrupt_marker
+            for p in paths:
+                if p:
+                    entry["recorded_paths"].add(p)
+            for s in sources:
+                if s:
+                    entry["sources"].add(s)
+            if profile:
+                entry["profiles"].add(profile)
+
+        # 1. Inspect account-wide authority root (read-only).
+        root_ok = True
+        if self.root.exists():
+            try:
+                self._validate_root_readonly()
+            except (LlmCoordError, OSError) as exc:
+                root_ok = False
+                issues.append({"kind": "unsafe_authority_root", "detail": str(exc)})
+
+        if root_ok and self.root.exists():
+            # 1a. Durable provenance records.
+            prov_dir = self.root / "provenance"
+            if prov_dir.exists():
+                try:
+                    validate_private_directory_readonly(prov_dir)
+                    entries = sorted(prov_dir.iterdir())
+                except (LlmCoordError, OSError) as exc:
+                    issues.append(
+                        {"kind": "unsafe_provenance_directory", "detail": str(exc)}
+                    )
+                    entries = []
+                for entry in entries:
+                    if entry.suffix != ".json" or not _is_hex64(entry.stem):
+                        issues.append(
+                            {
+                                "kind": "unexpected_provenance_entry",
+                                "name": entry.name,
+                            }
+                        )
+                        continue
+                    try:
+                        raw = private_read(entry)
+                        if raw is None:
+                            continue
+                        prov = parse_provenance_record(raw, expected_key=entry.stem)
+                    except (LlmCoordError, OSError) as exc:
+                        issues.append(
+                            {
+                                "kind": "corrupt_provenance_record",
+                                "physical_key": entry.stem,
+                                "detail": str(exc),
+                            }
+                        )
+                        continue
+                    merge_known(
+                        prov.physical_key,
+                        regime=prov.regime,
+                        regime_origin=prov.regime_origin,
+                        regime_generation=prov.regime_generation,
+                        paths=prov.known_paths,
+                        sources=("provenance",),
+                        profile=prov.last_profile or prov.first_profile,
+                        marker_version=prov.marker_version,
+                        marker_pruned=prov.marker_pruned,
+                    )
+
+            # 1b. Live checkout marker directories.
+            checkouts_dir = self.root / "checkouts"
+            if checkouts_dir.exists():
+                try:
+                    validate_private_directory_readonly(checkouts_dir)
+                    checkout_entries = sorted(checkouts_dir.iterdir())
+                except (LlmCoordError, OSError) as exc:
+                    issues.append(
+                        {"kind": "unsafe_checkouts_directory", "detail": str(exc)}
+                    )
+                    checkout_entries = []
+                for entry in checkout_entries:
+                    if not _is_hex64(entry.name):
+                        issues.append(
+                            {
+                                "kind": "unexpected_checkout_entry",
+                                "name": entry.name,
+                            }
+                        )
+                        continue
+                    try:
+                        validate_private_directory_readonly(entry)
+                    except (LlmCoordError, OSError) as exc:
+                        issues.append(
+                            {
+                                "kind": "unsafe_checkout_record",
+                                "physical_key": entry.name,
+                                "detail": str(exc),
+                            }
+                        )
+                        continue
+                    try:
+                        marker_raw = private_read(entry / "marker.json")
+                        owner_raw = private_read(entry / "owner.json")
+                    except (LlmCoordError, OSError):
+                        merge_known(
+                            entry.name,
+                            sources=("authority_marker",),
+                            corrupt_marker=True,
+                        )
+                        continue
+                    owner_path: str | None = None
+                    if isinstance(owner_raw, dict) and isinstance(
+                        owner_raw.get("checkout_path"), str
+                    ):
+                        owner_path = owner_raw["checkout_path"]
+                    if marker_raw is None:
+                        merge_known(
+                            entry.name,
+                            paths=(owner_path,) if owner_path else (),
+                            sources=("authority_directory",),
+                            profile=(
+                                owner_raw.get("profile")
+                                if isinstance(owner_raw, dict)
+                                else None
+                            ),
+                            marker_missing=True,
+                        )
+                        continue
+                    try:
+                        parsed = parse_authority_marker(marker_raw)
+                        if parsed.physical_key != entry.name:
+                            raise recovery_error("marker key mismatch")
+                    except LlmCoordError:
+                        merge_known(
+                            entry.name,
+                            sources=("authority_marker",),
+                            corrupt_marker=True,
+                        )
+                        continue
+                    merge_known(
+                        parsed.physical_key,
+                        regime=parsed.regime,
+                        regime_origin=parsed.regime_origin,
+                        regime_generation=parsed.regime_generation,
+                        paths=(owner_path,) if owner_path else (),
+                        sources=("authority_marker",),
+                        profile=parsed.owner_profile,
+                        marker_version=parsed.version,
+                    )
+
+            # 1c. Published participating-profile inventory snapshots.
+            inv_dir = self.root / "inventory" / "profiles"
+            if inv_dir.exists():
+                try:
+                    validate_private_directory_readonly(inv_dir)
+                    snap_entries = sorted(inv_dir.iterdir())
+                except (LlmCoordError, OSError) as exc:
+                    issues.append(
+                        {"kind": "unsafe_inventory_directory", "detail": str(exc)}
+                    )
+                    snap_entries = []
+                for entry in snap_entries:
+                    if entry.suffix != ".json" or not entry.stem:
+                        issues.append(
+                            {
+                                "kind": "unexpected_inventory_entry",
+                                "name": entry.name,
+                            }
+                        )
+                        continue
+                    try:
+                        raw = private_read(entry, max_bytes=INVENTORY_MAX_BYTES)
+                        if raw is None:
+                            continue
+                        snapshot = self._parse_profile_inventory_snapshot(
+                            raw, expected_id=entry.stem
+                        )
+                    except (LlmCoordError, OSError) as exc:
+                        issues.append(
+                            {
+                                "kind": "corrupt_profile_inventory",
+                                "name": entry.name,
+                                "detail": str(exc),
+                            }
+                        )
+                        continue
+                    snapshots_by_instance[snapshot["database_instance_id"]] = snapshot
+
+        # 2. Scan this profile's own registration tables live (read-only).
+        self_instance: str | None = None
+        try:
+            self_instance = self.installation.inspect()
+        except (LlmCoordError, OSError) as exc:
+            issues.append({"kind": "installation_binding_invalid", "detail": str(exc)})
+        self_stat: tuple[int, int] | None = None
+        try:
+            st = self.store.path.lstat()
+            self_stat = (st.st_dev, st.st_ino)
+        except OSError as exc:
+            issues.append({"kind": "self_database_unavailable", "detail": str(exc)})
+        scanned_instances: set[str] = set()
+        if self_instance is not None:
+            scanned_instances.add(self_instance)
+        try:
+            with self.store.connection() as connection:
+                self_inv = self._extract_store_registration_inventory(
+                    connection,
+                    profile_name=self.profile,
+                    database_instance_id=self_instance,
+                    prior_snapshot=(
+                        snapshots_by_instance.get(self_instance)
+                        if self_instance is not None
+                        else None
+                    ),
+                )
+        except (LlmCoordError, sqlite3.Error, OSError) as exc:
+            issues.append({"kind": "self_inventory_failed", "detail": str(exc)})
+        else:
+            profiles_summary.append(
+                {
+                    "profile": self.profile,
+                    "database_instance_id": self_inv["database_instance_id"],
+                    "schema_version": self_inv["schema_version"],
+                    "source": "self",
+                    "known_count": len(self_inv["known_checkouts"]),
+                    "unresolved_count": len(self_inv["unresolved_registrations"]),
+                }
+            )
+            for pk, item in self_inv["known_checkouts"].items():
+                merge_known(
+                    pk,
+                    regime=item["regime"],
+                    regime_origin=item["regime_origin"],
+                    regime_generation=item["regime_generation"],
+                    bound=item["bound"],
+                    paths=item["recorded_paths"],
+                    sources=item["sources"],
+                    profile=self.profile,
+                )
+            unresolved.extend(self_inv["unresolved_registrations"])
+
+        # 3. Scan peer profile databases in discovered profile roots (read-only).
+        visited_dbs: set[tuple[int, int]] = set()
+        if self_stat is not None:
+            visited_dbs.add(self_stat)
+        for profile_root in self._effective_profile_roots(profile_roots):
+            try:
+                reject_symlink_components(profile_root)
+                root_stat = profile_root.lstat()
+            except FileNotFoundError:
+                continue
+            except (LlmCoordError, OSError) as exc:
+                issues.append(
+                    {
+                        "kind": "unsafe_profile_root",
+                        "path": str(profile_root),
+                        "detail": str(exc),
+                    }
+                )
+                continue
+            if (
+                not stat.S_ISDIR(root_stat.st_mode)
+                or root_stat.st_uid != os.geteuid()
+                or root_stat.st_mode & 0o002
+            ):
+                issues.append(
+                    {
+                        "kind": "unsafe_profile_root",
+                        "path": str(profile_root),
+                        "detail": "profile root directory has unsafe ownership or mode",
+                    }
+                )
+                continue
+            try:
+                children = sorted(profile_root.iterdir())
+            except OSError as exc:
+                issues.append(
+                    {
+                        "kind": "unreadable_profile_root",
+                        "path": str(profile_root),
+                        "detail": str(exc),
+                    }
+                )
+                continue
+            for child in children:
+                try:
+                    child_stat = child.lstat()
+                except OSError as exc:
+                    issues.append(
+                        {
+                            "kind": "unreadable_profile_entry",
+                            "path": str(child),
+                            "detail": str(exc),
+                        }
+                    )
+                    continue
+                if stat.S_ISLNK(child_stat.st_mode):
+                    issues.append(
+                        {
+                            "kind": "unsafe_profile_entry",
+                            "profile": child.name,
+                            "detail": "profile directory is a symlink",
+                        }
+                    )
+                    continue
+                if not stat.S_ISDIR(child_stat.st_mode):
+                    continue
+                db_path = child / "control.sqlite3"
+                try:
+                    db_stat = db_path.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    issues.append(
+                        {
+                            "kind": "unreadable_profile",
+                            "profile": child.name,
+                            "detail": str(exc),
+                        }
+                    )
+                    continue
+                identity = (db_stat.st_dev, db_stat.st_ino)
+                if identity in visited_dbs:
+                    continue
+                visited_dbs.add(identity)
+                try:
+                    peer_inv = self._scan_peer_database(
+                        db_path,
+                        profile_name=child.name,
+                        snapshots_by_instance=snapshots_by_instance,
+                    )
+                except (LlmCoordError, sqlite3.Error, OSError, ValueError) as exc:
+                    issues.append(
+                        {
+                            "kind": "unreadable_profile",
+                            "profile": child.name,
+                            "detail": str(exc),
+                        }
+                    )
+                    continue
+                peer_inst = peer_inv["database_instance_id"]
+                if peer_inst is not None:
+                    scanned_instances.add(peer_inst)
+                profiles_summary.append(
+                    {
+                        "profile": child.name,
+                        "database_instance_id": peer_inst,
+                        "schema_version": peer_inv["schema_version"],
+                        "source": "peer_database",
+                        "known_count": len(peer_inv["known_checkouts"]),
+                        "unresolved_count": len(peer_inv["unresolved_registrations"]),
+                    }
+                )
+                for pk, item in peer_inv["known_checkouts"].items():
+                    merge_known(
+                        pk,
+                        regime=item["regime"],
+                        regime_origin=item["regime_origin"],
+                        regime_generation=item["regime_generation"],
+                        bound=item["bound"],
+                        paths=item["recorded_paths"],
+                        sources=item["sources"],
+                        profile=child.name,
+                    )
+                unresolved.extend(peer_inv["unresolved_registrations"])
+
+        # 4. Merge published snapshots for profiles outside scanned roots.
+        for inst_id, snapshot in sorted(snapshots_by_instance.items()):
+            if inst_id in scanned_instances:
+                continue
+            profiles_summary.append(
+                {
+                    "profile": snapshot["profile"],
+                    "database_instance_id": inst_id,
+                    "schema_version": snapshot["schema_version"],
+                    "source": "published_inventory",
+                    "known_count": len(snapshot["known_checkouts"]),
+                    "unresolved_count": len(snapshot["unresolved_registrations"]),
+                }
+            )
+            for pk, item in snapshot["known_checkouts"].items():
+                merge_known(
+                    pk,
+                    regime=item["regime"],
+                    regime_origin=item["regime_origin"],
+                    regime_generation=item["regime_generation"],
+                    bound=item["bound"],
+                    paths=item["recorded_paths"],
+                    sources=item["sources"],
+                    profile=snapshot["profile"],
+                )
+            unresolved.extend(snapshot["unresolved_registrations"])
+
+        serialized = {
+            pk: {
+                "physical_key": pk,
+                "regime": entry["regime"],
+                "regime_origin": entry["regime_origin"],
+                "regime_generation": entry["regime_generation"],
+                "bound": entry["bound"],
+                "recorded_paths": sorted(entry["recorded_paths"]),
+                "sources": sorted(entry["sources"]),
+                "profiles": sorted(entry["profiles"]),
+                "marker_version": entry["marker_version"],
+                "marker_pruned": entry["marker_pruned"],
+                "marker_missing": entry["marker_missing"],
+                "corrupt_marker": entry["corrupt_marker"],
+            }
+            for pk, entry in sorted(known_checkouts.items())
+        }
+        return {
+            "version": INVENTORY_VERSION,
+            "root": str(self.root),
+            "complete": not unresolved and not issues,
+            "known_checkouts": serialized,
+            "unresolved_registrations": unresolved,
+            "profiles": profiles_summary,
+            "issues": issues,
+        }
+
+    def classify_checkout(
+        self,
+        root: Path | str,
+        *,
+        profile_roots: Sequence[Path] | None = None,
+    ) -> CheckoutClassification:
+        """Read-only six-case checkout classification (ADR 0011).
+
+        Distinguishes ``old``, ``missing``, ``moved``, ``pruned``, ``new``, and
+        ``ambiguous`` without choosing or switching any regime and without
+        writing markers or reading other profiles' private conversations. Fails
+        closed: whenever prior use cannot be ruled out, the result is never
+        ``new``.
+        """
+        physical: PhysicalCheckout | None = None
+        try:
+            physical = PhysicalCheckout.inspect(Path(root))
+        except (LlmCoordError, OSError) as exc:
+            reason = (
+                "unsupported_filesystem"
+                if isinstance(exc, LlmCoordError)
+                and exc.details is not None
+                and "filesystem" in exc.details
+                else "identity_unverified"
+            )
+            return CheckoutClassification(
+                classification="ambiguous",
+                is_new=False,
+                physical_key=None,
+                canonical_path=None,
+                regime="legacy",
+                regime_origin="legacy",
+                regime_generation=0,
+                marker_version=None,
+                first_registration_id=None,
+                requires_recovery=True,
+                reasons=(reason,),
+                previous_paths=(),
+                provenance=None,
+                unresolved_registrations=(),
+                inventory_issues=({"kind": reason, "detail": str(exc)},),
+            )
+        try:
+            canonical_path = str(physical.root)
+            binding_json = encode(physical.binding).decode()
+            ambiguous_reasons: list[str] = []
+            local_issues: list[dict[str, Any]] = []
+
+            # Validate installation binding read-only.
+            try:
+                self.installation.inspect()
+            except (LlmCoordError, OSError) as exc:
+                ambiguous_reasons.append("installation_binding_invalid")
+                local_issues.append(
+                    {"kind": "installation_binding_invalid", "detail": str(exc)}
+                )
+
+            # Validate authority root read-only if it already exists.
+            root_safe = True
+            if self.root.exists():
+                try:
+                    self._validate_root_readonly()
+                except (LlmCoordError, OSError) as exc:
+                    root_safe = False
+                    ambiguous_reasons.append("unsafe_authority_root")
+                    local_issues.append(
+                        {"kind": "unsafe_authority_root", "detail": str(exc)}
+                    )
+
+            # Read local SQLite bindings and provenance read-only.
+            local_bindings: list[sqlite3.Row] = []
+            local_regime: sqlite3.Row | None = None
+            local_prov: sqlite3.Row | None = None
+            local_bound = False
+            local_registered_paths: set[str] = set()
+            with self.store.connection() as connection:
+                tables = {
+                    str(row["name"])
+                    for row in connection.execute(
+                        "SELECT name FROM sqlite_schema WHERE type='table'"
+                    )
+                }
+                if "authority_checkouts" in tables:
+                    if "checkouts" in tables:
+                        local_bindings = connection.execute(
+                            "SELECT a.* FROM authority_checkouts a "
+                            "LEFT JOIN checkouts c ON c.checkout_id=a.checkout_id "
+                            "WHERE a.physical_key=? OR c.canonical_path=?",
+                            (physical.key, canonical_path),
+                        ).fetchall()
+                    else:
+                        local_bindings = connection.execute(
+                            "SELECT * FROM authority_checkouts WHERE physical_key=?",
+                            (physical.key,),
+                        ).fetchall()
+                if "checkout_regimes" in tables:
+                    local_regime = connection.execute(
+                        "SELECT * FROM checkout_regimes WHERE physical_key=?",
+                        (physical.key,),
+                    ).fetchone()
+                if "checkout_registration_provenance" in tables:
+                    local_prov = connection.execute(
+                        "SELECT * FROM checkout_registration_provenance "
+                        "WHERE physical_key=?",
+                        (physical.key,),
+                    ).fetchone()
+                if (
+                    any(row["physical_key"] == physical.key for row in local_bindings)
+                    or local_regime is not None
+                ):
+                    local_bound = True
+                if not local_bound and "legacy_claim_bindings" in tables:
+                    local_bound = (
+                        connection.execute(
+                            "SELECT 1 FROM legacy_claim_bindings "
+                            "WHERE physical_key=? LIMIT 1",
+                            (physical.key,),
+                        ).fetchone()
+                        is not None
+                    )
+                if not local_bound and "authority_journals" in tables:
+                    local_bound = (
+                        connection.execute(
+                            "SELECT 1 FROM authority_journals "
+                            "WHERE physical_key=? LIMIT 1",
+                            (physical.key,),
+                        ).fetchone()
+                        is not None
+                    )
+                if "checkouts" in tables:
+                    for row in connection.execute(
+                        "SELECT canonical_path FROM checkouts WHERE canonical_path=?",
+                        (canonical_path,),
+                    ):
+                        local_registered_paths.add(str(row["canonical_path"]))
+                if "repositories" in tables:
+                    for row in connection.execute(
+                        "SELECT main_worktree_path FROM repositories "
+                        "WHERE main_worktree_path=?",
+                        (canonical_path,),
+                    ):
+                        local_registered_paths.add(str(row["main_worktree_path"]))
+                if "repository_registration_provenance" in tables:
+                    for row in connection.execute(
+                        "SELECT canonical_path FROM repository_registration_provenance "
+                        "WHERE canonical_path=?",
+                        (canonical_path,),
+                    ):
+                        local_registered_paths.add(str(row["canonical_path"]))
+
+            if any(
+                row["physical_key"] != physical.key
+                or row["binding_json"] != binding_json
+                for row in local_bindings
+            ):
+                ambiguous_reasons.append("identity_changed")
+            if (
+                local_prov is not None
+                and local_prov["binding_json"] is not None
+                and local_prov["binding_json"] != binding_json
+            ):
+                ambiguous_reasons.append("provenance_identity_changed")
+
+            # Read target checkout's on-disk marker, owner record, and provenance.
+            checkout_dir = self._directory(physical.key)
+            checkout_dir_exists = False
+            parsed_marker: AuthorityMarker | None = None
+            owner_raw: dict[str, Any] | None = None
+            prov: CheckoutProvenance | None = None
+            if root_safe and self.root.exists():
+                if checkout_dir.exists():
+                    checkout_dir_exists = True
+                    try:
+                        validate_private_directory_readonly(checkout_dir)
+                        marker_raw = private_read(checkout_dir / "marker.json")
+                        owner_raw = private_read(checkout_dir / "owner.json")
+                    except (LlmCoordError, OSError) as exc:
+                        ambiguous_reasons.append("corrupt_authority_record")
+                        local_issues.append(
+                            {"kind": "corrupt_authority_record", "detail": str(exc)}
+                        )
+                    else:
+                        if marker_raw is not None:
+                            try:
+                                parsed_marker = parse_authority_marker(marker_raw)
+                                if (
+                                    parsed_marker.physical_key != physical.key
+                                    or parsed_marker.binding != physical.binding
+                                ):
+                                    raise recovery_error(
+                                        "authority marker identity does not match"
+                                    )
+                            except LlmCoordError as exc:
+                                ambiguous_reasons.append("corrupt_marker")
+                                local_issues.append(
+                                    {"kind": "corrupt_marker", "detail": str(exc)}
+                                )
+                        if owner_raw is not None and (
+                            owner_raw.get("checkout_path") is not None
+                            and (
+                                not isinstance(owner_raw["checkout_path"], str)
+                                or not Path(owner_raw["checkout_path"]).is_absolute()
+                            )
+                        ):
+                            ambiguous_reasons.append("corrupt_owner_record")
+                prov_path = self._provenance_path(physical.key)
+                if prov_path.exists():
+                    try:
+                        validate_private_directory_readonly(prov_path.parent)
+                        prov_raw = private_read(prov_path)
+                        if prov_raw is not None:
+                            prov = parse_provenance_record(
+                                prov_raw, expected_key=physical.key
+                            )
+                            if prov.binding != physical.binding:
+                                raise recovery_error(
+                                    "checkout provenance binding does not match"
+                                )
+                    except (LlmCoordError, OSError) as exc:
+                        ambiguous_reasons.append("corrupt_provenance")
+                        local_issues.append(
+                            {"kind": "corrupt_provenance", "detail": str(exc)}
+                        )
+
+            matching_local_binding = next(
+                (row for row in local_bindings if row["physical_key"] == physical.key),
+                None,
+            )
+            if (
+                parsed_marker is not None
+                and matching_local_binding is not None
+                and parsed_marker.generation
+                < int(matching_local_binding["marker_generation"])
+            ):
+                ambiguous_reasons.append("marker_generation_regressed")
+
+            # Cross-check marker vs durable provenance and local regime row.
+            if (
+                parsed_marker is not None
+                and prov is not None
+                and (
+                    _REGIME_RANKS[parsed_marker.regime] < _REGIME_RANKS[prov.regime]
+                    or parsed_marker.regime_generation < prov.regime_generation
+                    or (
+                        prov.regime_origin == "cutover"
+                        and parsed_marker.regime_origin != "cutover"
+                    )
+                    or (
+                        prov.regime_origin == "first_registration"
+                        and parsed_marker.regime_origin != "first_registration"
+                    )
+                    or (
+                        parsed_marker.regime_origin == "first_registration"
+                        and prov.regime_origin != "first_registration"
+                    )
+                )
+            ):
+                ambiguous_reasons.append("provenance_contradicts_marker")
+
+            local_regime_columns = (
+                frozenset(local_regime.keys())
+                if local_regime is not None
+                else frozenset()
+            )
+            if parsed_marker is not None and local_regime is not None:
+                local_reg_val = str(local_regime["regime"])
+                local_origin_val = (
+                    str(local_regime["regime_origin"])
+                    if "regime_origin" in local_regime_columns
+                    else (
+                        "cutover"
+                        if local_reg_val in {"transition", "workspace"}
+                        else "legacy"
+                    )
+                )
+                if (
+                    (local_reg_val == "workspace" and parsed_marker.regime == "legacy")
+                    or (
+                        local_origin_val == "first_registration"
+                        and parsed_marker.regime_origin != "first_registration"
+                    )
+                    or (
+                        local_origin_val == "cutover"
+                        and parsed_marker.regime_origin == "first_registration"
+                    )
+                ):
+                    ambiguous_reasons.append("local_regime_contradicts_marker")
+
+            inventory = self.legacy_inventory(profile_roots=profile_roots)
+            inv_entry = inventory["known_checkouts"].get(physical.key)
+            unresolved = tuple(inventory["unresolved_registrations"])
+            inv_issues = tuple([*local_issues, *inventory["issues"]])
+
+            if inv_entry is not None and inv_entry.get("corrupt_marker"):
+                ambiguous_reasons.append("corrupt_marker")
+
+            if ambiguous_reasons:
+                return CheckoutClassification(
+                    classification="ambiguous",
+                    is_new=False,
+                    physical_key=physical.key,
+                    canonical_path=canonical_path,
+                    regime=(
+                        parsed_marker.regime
+                        if parsed_marker is not None
+                        else prov.regime
+                        if prov is not None
+                        else "legacy"
+                    ),
+                    regime_origin=(
+                        parsed_marker.regime_origin
+                        if parsed_marker is not None
+                        else prov.regime_origin
+                        if prov is not None
+                        else "legacy"
+                    ),
+                    regime_generation=(
+                        parsed_marker.regime_generation
+                        if parsed_marker is not None
+                        else prov.regime_generation
+                        if prov is not None
+                        else 0
+                    ),
+                    marker_version=(
+                        parsed_marker.version if parsed_marker is not None else None
+                    ),
+                    first_registration_id=(
+                        parsed_marker.first_registration_id
+                        if parsed_marker is not None
+                        else prov.first_registration_id
+                        if prov is not None
+                        else None
+                    ),
+                    requires_recovery=True,
+                    reasons=tuple(dict.fromkeys(ambiguous_reasons)),
+                    previous_paths=prov.known_paths if prov is not None else (),
+                    provenance=prov.to_dict() if prov is not None else None,
+                    unresolved_registrations=unresolved,
+                    inventory_issues=inv_issues,
+                )
+
+            # Collect known diagnostic paths for move detection.
+            known_paths: set[str] = set()
+            owner_path = (
+                str(owner_raw["checkout_path"])
+                if isinstance(owner_raw, dict)
+                and isinstance(owner_raw.get("checkout_path"), str)
+                else None
+            )
+            if owner_path is not None:
+                known_paths.add(owner_path)
+            if prov is not None:
+                known_paths.update(prov.known_paths)
+                if prov.last_known_path is not None:
+                    known_paths.add(prov.last_known_path)
+            if inv_entry is not None:
+                known_paths.update(inv_entry["recorded_paths"])
+            if local_prov is not None:
+                if local_prov["last_known_path"] is not None:
+                    known_paths.add(str(local_prov["last_known_path"]))
+                try:
+                    lp = json.loads(local_prov["known_paths_json"])
+                    if isinstance(lp, list):
+                        known_paths.update(p for p in lp if isinstance(p, str))
+                except ValueError:
+                    pass
+            known_paths.update(local_registered_paths)
+
+            # Branch A: No marker.json currently on disk.
+            if parsed_marker is None:
+                if local_bound:
+                    reasons_a = ["missing_bound_marker"]
+                    if prov is not None and prov.marker_pruned:
+                        reasons_a.append("marker_pruned")
+                    eff_regime = (
+                        str(local_regime["regime"])
+                        if local_regime is not None
+                        else prov.regime
+                        if prov is not None
+                        else "legacy"
+                    )
+                    eff_origin: RegimeOrigin = (
+                        cast(RegimeOrigin, str(local_regime["regime_origin"]))
+                        if local_regime is not None
+                        and "regime_origin" in local_regime_columns
+                        else prov.regime_origin
+                        if prov is not None
+                        else "cutover"
+                        if eff_regime in {"transition", "workspace"}
+                        else "legacy"
+                    )
+                    eff_gen = (
+                        int(local_regime["generation"])
+                        if local_regime is not None
+                        else prov.regime_generation
+                        if prov is not None
+                        else 0
+                    )
+                    return CheckoutClassification(
+                        classification="missing",
+                        is_new=False,
+                        physical_key=physical.key,
+                        canonical_path=canonical_path,
+                        regime=eff_regime,
+                        regime_origin=eff_origin,
+                        regime_generation=eff_gen,
+                        marker_version=None,
+                        first_registration_id=(
+                            prov.first_registration_id if prov is not None else None
+                        ),
+                        requires_recovery=True,
+                        reasons=tuple(reasons_a),
+                        previous_paths=tuple(sorted(known_paths)),
+                        provenance=prov.to_dict() if prov is not None else None,
+                        unresolved_registrations=unresolved,
+                        inventory_issues=inv_issues,
+                    )
+
+                if prov is not None and prov.marker_pruned:
+                    pruned_reasons = ["marker_pruned"]
+                    if (
+                        prov.last_known_path is not None
+                        and prov.last_known_path != canonical_path
+                    ):
+                        pruned_reasons.append("path_changed")
+                    return CheckoutClassification(
+                        classification="pruned",
+                        is_new=False,
+                        physical_key=physical.key,
+                        canonical_path=canonical_path,
+                        regime=prov.regime,
+                        regime_origin=prov.regime_origin,
+                        regime_generation=prov.regime_generation,
+                        marker_version=None,
+                        first_registration_id=prov.first_registration_id,
+                        requires_recovery=False,
+                        reasons=tuple(pruned_reasons),
+                        previous_paths=tuple(sorted(known_paths)),
+                        provenance=prov.to_dict(),
+                        unresolved_registrations=unresolved,
+                        inventory_issues=inv_issues,
+                    )
+
+                marker_expected = (
+                    checkout_dir_exists
+                    or (prov is not None and prov.marker_version is not None)
+                    or (inv_entry is not None and bool(inv_entry.get("bound")))
+                    or (
+                        local_prov is not None
+                        and local_prov["marker_version"] is not None
+                    )
+                )
+                if marker_expected:
+                    miss_reasons: list[str] = []
+                    if checkout_dir_exists:
+                        miss_reasons.append("marker_missing_in_authority_directory")
+                    if prov is not None and prov.marker_version is not None:
+                        miss_reasons.append("marker_missing_for_provenance")
+                    if inv_entry is not None and inv_entry.get("bound"):
+                        miss_reasons.append("marker_missing_for_bound_profile")
+                    if (
+                        local_prov is not None
+                        and local_prov["marker_version"] is not None
+                    ):
+                        miss_reasons.append("marker_missing_for_local_provenance")
+                    eff_regime = (
+                        prov.regime
+                        if prov is not None
+                        else inv_entry["regime"]
+                        if inv_entry is not None
+                        else "legacy"
+                    )
+                    eff_origin = (
+                        prov.regime_origin
+                        if prov is not None
+                        else cast(RegimeOrigin, inv_entry["regime_origin"])
+                        if inv_entry is not None
+                        else "legacy"
+                    )
+                    eff_gen = (
+                        prov.regime_generation
+                        if prov is not None
+                        else int(inv_entry["regime_generation"])
+                        if inv_entry is not None
+                        else 0
+                    )
+                    return CheckoutClassification(
+                        classification="missing",
+                        is_new=False,
+                        physical_key=physical.key,
+                        canonical_path=canonical_path,
+                        regime=eff_regime,
+                        regime_origin=eff_origin,
+                        regime_generation=eff_gen,
+                        marker_version=None,
+                        first_registration_id=(
+                            prov.first_registration_id if prov is not None else None
+                        ),
+                        requires_recovery=True,
+                        reasons=tuple(miss_reasons),
+                        previous_paths=tuple(sorted(known_paths)),
+                        provenance=prov.to_dict() if prov is not None else None,
+                        unresolved_registrations=unresolved,
+                        inventory_issues=inv_issues,
+                    )
+
+                # Known from pre-authority registration or unbound provenance.
+                if (
+                    prov is not None
+                    or inv_entry is not None
+                    or local_prov is not None
+                    or bool(local_registered_paths)
+                ):
+                    if prov is not None and prov.last_known_path is not None:
+                        is_moved = prov.last_known_path != canonical_path
+                    elif known_paths:
+                        is_moved = canonical_path not in known_paths
+                    else:
+                        is_moved = False
+                    eff_regime = (
+                        prov.regime
+                        if prov is not None
+                        else inv_entry["regime"]
+                        if inv_entry is not None
+                        else "legacy"
+                    )
+                    eff_origin = (
+                        prov.regime_origin
+                        if prov is not None
+                        else cast(RegimeOrigin, inv_entry["regime_origin"])
+                        if inv_entry is not None
+                        else "legacy"
+                    )
+                    eff_gen = (
+                        prov.regime_generation
+                        if prov is not None
+                        else int(inv_entry["regime_generation"])
+                        if inv_entry is not None
+                        else 0
+                    )
+                    return CheckoutClassification(
+                        classification="moved" if is_moved else "old",
+                        is_new=False,
+                        physical_key=physical.key,
+                        canonical_path=canonical_path,
+                        regime=eff_regime,
+                        regime_origin=eff_origin,
+                        regime_generation=eff_gen,
+                        marker_version=None,
+                        first_registration_id=(
+                            prov.first_registration_id if prov is not None else None
+                        ),
+                        requires_recovery=False,
+                        reasons=(
+                            ("registered_path_moved",)
+                            if is_moved
+                            else ("known_legacy_registration",)
+                        ),
+                        previous_paths=tuple(
+                            sorted(p for p in known_paths if p != canonical_path)
+                            if is_moved
+                            else sorted(known_paths)
+                        ),
+                        provenance=prov.to_dict() if prov is not None else None,
+                        unresolved_registrations=unresolved,
+                        inventory_issues=inv_issues,
+                    )
+
+                # Completely unknown key: fail closed if inventory cannot rule
+                # out prior use.
+                if unresolved or inv_issues:
+                    fail_reasons: list[str] = []
+                    if unresolved:
+                        fail_reasons.append("unresolved_registrations")
+                    if inv_issues:
+                        fail_reasons.append("incomplete_inventory")
+                    return CheckoutClassification(
+                        classification="ambiguous",
+                        is_new=False,
+                        physical_key=physical.key,
+                        canonical_path=canonical_path,
+                        regime="legacy",
+                        regime_origin="legacy",
+                        regime_generation=0,
+                        marker_version=None,
+                        first_registration_id=None,
+                        requires_recovery=bool(inv_issues),
+                        reasons=tuple(fail_reasons),
+                        previous_paths=(),
+                        provenance=None,
+                        unresolved_registrations=unresolved,
+                        inventory_issues=inv_issues,
+                    )
+
+                return CheckoutClassification(
+                    classification="new",
+                    is_new=True,
+                    physical_key=physical.key,
+                    canonical_path=canonical_path,
+                    regime="legacy",
+                    regime_origin="legacy",
+                    regime_generation=0,
+                    marker_version=None,
+                    first_registration_id=None,
+                    requires_recovery=False,
+                    reasons=("verified_new_checkout",),
+                    previous_paths=(),
+                    provenance=None,
+                    unresolved_registrations=(),
+                    inventory_issues=(),
+                )
+
+            # Branch B: Valid, consistent marker.json exists on disk.
+            eff_regime = parsed_marker.regime
+            eff_origin = parsed_marker.regime_origin
+            eff_gen = parsed_marker.regime_generation
+            if (
+                local_regime is not None
+                and _REGIME_RANKS[str(local_regime["regime"])]
+                > _REGIME_RANKS[eff_regime]
+            ):
+                eff_regime = "transition"
+                if eff_origin == "legacy":
+                    eff_origin = "cutover"
+            if owner_path is not None:
+                is_moved = owner_path != canonical_path
+            elif prov is not None and prov.last_known_path is not None:
+                is_moved = prov.last_known_path != canonical_path
+            elif known_paths:
+                is_moved = canonical_path not in known_paths
+            else:
+                is_moved = False
+            reasons_b = ["existing_marker"]
+            if is_moved:
+                reasons_b.append("checkout_moved")
+            if parsed_marker.state != "clean":
+                reasons_b.append("dirty_marker")
+            return CheckoutClassification(
+                classification="moved" if is_moved else "old",
+                is_new=False,
+                physical_key=physical.key,
+                canonical_path=canonical_path,
+                regime=eff_regime,
+                regime_origin=eff_origin,
+                regime_generation=eff_gen,
+                marker_version=parsed_marker.version,
+                first_registration_id=parsed_marker.first_registration_id,
+                requires_recovery=parsed_marker.state != "clean",
+                reasons=tuple(reasons_b),
+                previous_paths=tuple(
+                    sorted(p for p in known_paths if p != canonical_path)
+                    if is_moved
+                    else sorted(known_paths)
+                ),
+                provenance=prov.to_dict() if prov is not None else None,
+                unresolved_registrations=unresolved,
+                inventory_issues=inv_issues,
+            )
+        finally:
+            physical.close()
 
 
 @contextmanager
