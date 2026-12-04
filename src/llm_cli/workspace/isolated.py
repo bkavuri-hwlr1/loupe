@@ -175,16 +175,45 @@ def _read(descriptor: int, limit: int) -> bytes:
     return b"".join(chunks)
 
 
+# Every passive Git command, including the one source listing behind each
+# source count, is bounded to this much output (stdout and stderr) and time.
+SOURCE_LISTING_MAX_BYTES = 16 * 1024 * 1024
+SOURCE_LISTING_MAX_SECONDS = 30
+
+
 def _passive(root: Path, arguments: list[str]) -> bytes:
     code, data = _bounded_git(
         root,
         arguments,
-        deadline=time.monotonic() + 30,
-        limit=16 * 1024 * 1024,
+        deadline=time.monotonic() + SOURCE_LISTING_MAX_SECONDS,
+        limit=SOURCE_LISTING_MAX_BYTES,
     )
     if code not in {0, 1}:
         raise _error("could not pin isolated source policy")
     return data
+
+
+def source_listing_refusal(operation: str, exc: _BudgetExceeded) -> LlmCoordError:
+    """Name the listing budget that stopped ``operation``.
+
+    Details carry ``budget`` (``bytes`` or ``time``) and its limit, never a
+    path count: an overrun proves nothing about how many paths exist.
+    """
+    prefix = f"{operation} could not list source paths: Git exceeded its "
+    if str(exc) == "time_budget_exceeded":
+        return LlmCoordError(
+            ErrorCode.REPOSITORY_UNSAFE,
+            prefix + f"{SOURCE_LISTING_MAX_SECONDS}-second time budget; let disk "
+            "activity settle so the listing can finish, then retry",
+            {"budget": "time", "limit_seconds": SOURCE_LISTING_MAX_SECONDS},
+        )
+    return LlmCoordError(
+        ErrorCode.REPOSITORY_UNSAFE,
+        prefix + f"{SOURCE_LISTING_MAX_BYTES // (1024 * 1024)} MiB byte budget for "
+        "path names; ignore generated untracked files or shorten long path "
+        "names, then retry",
+        {"budget": "bytes", "limit_bytes": SOURCE_LISTING_MAX_BYTES},
+    )
 
 
 def _source_path_budget(max_paths: int) -> int:
@@ -197,17 +226,26 @@ def _source_path_budget(max_paths: int) -> int:
     return max_paths
 
 
-def listed_source_paths(root: Path) -> tuple[str, ...]:
-    """Return tracked and nonignored untracked paths, deduplicating index stages."""
-    raw = _passive(
-        root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
-    )
+def listed_source_paths(
+    root: Path, *, operation: str = "source listing"
+) -> tuple[str, ...]:
+    """Return tracked and nonignored untracked paths, deduplicating index stages.
+
+    A listing past its byte or time budget is a ``REPOSITORY_UNSAFE`` refusal
+    naming ``operation`` and the budget.
+    """
+    try:
+        raw = _passive(
+            root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+        )
+    except _BudgetExceeded as exc:
+        raise source_listing_refusal(operation, exc) from exc
     return tuple(sorted({os.fsdecode(path) for path in raw.split(b"\0") if path}))
 
 
 def _source_paths(root: Path, max_paths: int = 20_000) -> tuple[str, ...]:
     _source_path_budget(max_paths)
-    paths = listed_source_paths(root)
+    paths = listed_source_paths(root, operation="isolated source capture")
     if len(paths) > max_paths:
         remedy = (
             f"raise isolated.source_max_paths (maximum {MAX_ISOLATED_SOURCE_PATHS}) "

@@ -32,13 +32,11 @@ from llm_cli.daemon.service import DaemonService
 from llm_cli.errors import ErrorCode, LlmCoordError
 from llm_cli.paths import AppPaths
 from llm_cli.providers.base import ModelTurn, ToolCallResult
+from llm_cli.storage.control import ControlStore
 
 
-def _service(
-    tmp_path: Path, provider: ScriptedProvider, boot_id: str
-) -> DaemonService:
-    """A daemon for the profile in ``tmp_path``; each boot ID is a restart."""
-    paths = AppPaths.resolve(
+def _paths(tmp_path: Path) -> AppPaths:
+    return AppPaths.resolve(
         "test",
         environ={
             "LLM_COORD_CONFIG_HOME": str(tmp_path / "config"),
@@ -48,8 +46,12 @@ def _service(
         },
         home=tmp_path,
     )
+
+
+def _service(tmp_path: Path, provider: ScriptedProvider, boot_id: str) -> DaemonService:
+    """A daemon for the profile in ``tmp_path``; each boot ID is a restart."""
     service = DaemonService(
-        paths,
+        _paths(tmp_path),
         Settings(profile_id="test"),
         asyncio.Event(),
         boot_id=boot_id,
@@ -321,30 +323,44 @@ def test_startup_leaves_an_in_flight_shared_execution_for_a_later_attempt(
     asyncio.run(interrupted())
     unused = ScriptedProvider(provider.model, [])
 
+    def interrupted_state() -> tuple[object, ...]:
+        # Read without a daemon, so nothing recovers or takes ownership.
+        store = ControlStore(_paths(tmp_path).control_db)
+        execution = store.get_execution("in-flight", 1)
+        task = store.get_task("in-flight")
+        assert execution is not None and task is not None
+        return (
+            execution.state,
+            execution.failure_code,
+            execution.boot_id,
+            task.state,
+            task.current_claim_id,
+        )
+
+    interrupted = interrupted_state()
+    assert interrupted[0] == "running"
+
     with monkeypatch.context() as patch:
         calls = force_listing_overrun(patch, budget)
         service = _service(tmp_path, unused, "boot-overrun")
         try:
             assert str(root) in calls, "startup recovery did not attempt the handoff"
-            before = service.store.get_execution("in-flight", 1)
-            assert before is not None
-            assert before.state == "running", before
-            assert before.failure_code is None
-            assert not service.physical_authority.is_owned(root)
             assert service.startup_recovery is not None
-            assert "failed_safe" not in service.startup_recovery.summary
-            task = service.store.get_task("in-flight")
+            # Skipped for a later attempt: reported, but neither parked nor settled.
+            assert service.startup_recovery.summary == {"operator_attention": 1}
+            assert not service.physical_authority.is_owned(root)
         finally:
             service.close()
+    assert interrupted_state() == interrupted
     assert (root / "docs/guide.md").read_text() == "base\n"
 
-    # The next acquisition takes the checkout back and recovers the execution.
+    # The next acquisition takes the checkout back and resumes the execution.
     service = _service(tmp_path, unused, "boot-after")
     try:
         assert service.startup_recovery is not None
-        assert service.startup_recovery.summary == {"failed_safe": 1}
+        assert service.startup_recovery.summary == {"resuming": 1}
         execution = service.store.get_execution("in-flight", 1)
-        assert execution is not None and execution.state == "failed"
-        assert service.store.get_task("in-flight") == task
+        assert execution is not None and execution.state == "running"
+        assert execution.failure_code is None
     finally:
         service.close()

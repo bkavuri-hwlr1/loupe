@@ -94,3 +94,27 @@ def test_clean_handoff_budget_refusal_is_retryable(
             assert owner.is_owned(root)
     finally:
         owner.close()
+
+
+@pytest.mark.parametrize("budget", BUDGETS)
+def test_cutover_preview_names_the_listing_budget(
+    tmp_path: Path,
+    repository_factory: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    budget: str,
+) -> None:
+    from llm_cli.workspace.regime import CutoverManager
+
+    root = repository_factory(tmp_path, {"a.py": "pass\n", "b.py": "pass\n"})
+    owner = _owner(tmp_path, root, "cutover")
+    try:
+        force_listing_overrun(monkeypatch, budget)
+        with pytest.raises(LlmCoordError) as refused:
+            CutoverManager(owner.store, owner).preview(root)
+        assert refused.value.code is ErrorCode.CUTOVER_BLOCKED
+        assert refused.value.message.startswith(
+            "cutover could not list source paths: Git exceeded its "
+            + ("16 MiB byte budget" if budget == "bytes" else "30-second time budget")
+        )
+    finally:
+        owner.close()

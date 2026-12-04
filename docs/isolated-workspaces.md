@@ -67,6 +67,25 @@ source and retains its workspace and proposals. Cutover has separate
 [checkpoint budgets](workspace-cutover.md#preview-every-mapping-before-applying).
 See the [handoff and cutover measurements](experiments/authority-scale-c24-2026-11-17.md).
 
+Every one of these counts starts from one `git ls-files` listing of tracked
+and nonignored untracked paths. That listing has its own budgets: 16 MiB of
+Git output and 30 seconds. Long path names can exhaust the byte budget below
+the path-count limits; 100,000 paths averaging about 170 bytes exceed it. An
+overrun is a `REPOSITORY_UNSAFE` refusal that names the operation and the
+budget, for example `shared session admission could not list source paths:
+Git exceeded its 16 MiB byte budget for path names; …`. Its details carry
+`budget` (`bytes` or `time`) and `limit_bytes` (16777216) or `limit_seconds`
+(30), never a path count. Isolated admission and its later source captures
+report `isolated source capture`. A clean handoff reports `clean handoff` with
+`CHECKOUT_FOREIGN_RECOVERY_REQUIRED`, like a count refusal. The task that
+needed the checkout is refused and nothing is parked. At daemon startup,
+recovery skips that checkout, so the daemon starts and its open isolated
+workspaces and in-flight shared executions stay as they were; the next task
+or restart retries the handoff. To fit the byte budget, ignore generated
+untracked files or shorten long path names; for the time budget, let disk
+activity settle. Then retry. Cutover reports the same message with
+`CUTOVER_BLOCKED`.
+
 The [recorded synthetic admission experiment](experiments/isolated-admission-c18-2026-10-30.md)
 explains the defaults and the remaining 100,000-file refusal. These are count
 limits, not promises that every checkout layout or body size fits other bounds.
