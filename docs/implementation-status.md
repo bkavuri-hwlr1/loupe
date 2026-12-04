@@ -59,7 +59,15 @@ the remaining planned capabilities are listed below.
   evidence without raising byte, depth or time limits. Count settings also
   govern safe points, refresh/switch snapshots and mandatory private-value
   cleanup. Ownership handoff and cutover use separate fixed limits of 100,000
-  and 50,000 source paths respectively (C24). Isolated admission count
+  and 50,000 source paths respectively (C24). When Git's underlying
+  `git ls-files` source listing exceeds its unchanged 16 MiB byte or 30-second
+  time budget, shared admission and isolated source capture refuse with
+  `REPOSITORY_UNSAFE` naming the operation and budget (`budget: "bytes"` /
+  `limit_bytes: 16777216` or `budget: "time"` / `limit_seconds: 30`), cutover
+  refuses with `CUTOVER_BLOCKED`, and clean handoff returns retryable
+  `CHECKOUT_FOREIGN_RECOVERY_REQUIRED` so daemon startup skips the checkout
+  without parking shared executions or quarantining isolated workspaces (Wave 14
+  C25). Isolated admission count
   refusals name the setting. Previews honor the profile default and explicit flags.
   Larger process workspaces still retain ordinary unknown output when the
   separately bounded classifier cannot prove cleanup authority, while known
@@ -1438,10 +1446,12 @@ semantic search; product code, defaults and dependencies are unchanged. See the
 [F6 report](experiments/semantic-retrieval-f6-2026-11-29.md) and
 [unmodified result](experiments/semantic-retrieval-f6-2026-11-29.json).
 
-Wave 14 is planned in [`parallel-work-plan.md`](parallel-work-plan.md#at-a-glance-wave-14):
-clear refusals when Git's path listing exceeds its budget (C25), claim-free
-first registration behind a switch (G7), a 24-hour multi-session soak (E5)
-and 0.1.0a6 with commit and branch exports (D7).
+Wave 14 is in progress in [`parallel-work-plan.md`](parallel-work-plan.md#at-a-glance-wave-14):
+C25 (clear refusals when Git's path listing exceeds its 16 MiB byte or
+30-second time budget, keeping handoffs retryable so daemon startup leaves open
+isolated workspaces and in-flight shared executions untouched) is implemented;
+claim-free first registration behind a switch (G7), a 24-hour multi-session
+soak (E5), and 0.1.0a6 with commit and branch exports (D7) remain.
 
 The full phased design remains in
 [`llm-cli-implementation-plan.md`](llm-cli-implementation-plan.md).
