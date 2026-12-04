@@ -1385,12 +1385,13 @@ profile with the pinned release's locked dependencies, from 0.1.0a4 onward.
 CI runs it on Linux for pull requests and on Linux and Apple Silicon for
 release tags (E4).
 
-Wave 13 is in progress; see [`parallel-work-plan.md`](parallel-work-plan.md#at-a-glance-wave-13).
+Wave 13 is merged; see [`parallel-work-plan.md`](parallel-work-plan.md#at-a-glance-wave-13-merged).
 C24 (checkouts above 20,000 source paths keep working), E4 (the in-place
 upgrade check in CI), G5 (the claim-free start design), and C23 (exact-base
 commit and branch exports with control migration 35 and `--format commit`) are
 merged. F6 completed its frozen local embedding comparison and recorded a
-conclusive **no-go** for F4. E2's live run still waits for provider sign-ins.
+conclusive **no-go** for F4. E2 was dropped on December 3, 2026, without a
+live run.
 
 0.1.0a5 shipped C24's large-checkout handoff fix and E4's CI upgrade check to
 Homebrew on November 30, 2026; see its
@@ -1436,6 +1437,11 @@ recalculation from per-query ranks matched with zero mismatches. F4,
 semantic search; product code, defaults and dependencies are unchanged. See the
 [F6 report](experiments/semantic-retrieval-f6-2026-11-29.md) and
 [unmodified result](experiments/semantic-retrieval-f6-2026-11-29.json).
+
+Wave 14 is planned in [`parallel-work-plan.md`](parallel-work-plan.md#at-a-glance-wave-14):
+clear refusals when Git's path listing exceeds its budget (C25), claim-free
+first registration behind a switch (G7), a 24-hour multi-session soak (E5)
+and 0.1.0a6 with commit and branch exports (D7).
 
 The full phased design remains in
 [`llm-cli-implementation-plan.md`](llm-cli-implementation-plan.md).

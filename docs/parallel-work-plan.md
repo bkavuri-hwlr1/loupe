@@ -1,13 +1,14 @@
 # Parallel work plan
 
 Date: 2026-10-13, extended 2026-10-16, 2026-10-22, 2026-10-24, 2026-10-30 and
-2026-11-13. Waves 1–3 started from
+2026-11-13 and 2026-12-03. Waves 1–3 started from
 `main` after #38, #39 and #41 and are merged (through #56). Waves 4–7 started
 from `main` at #56 and are merged (through #72). Waves 8–11 started from `main`
 at #72 and shipped in 0.1.0a3 (through #85). Wave 12 started from `main` at
 #86 and is merged (through #95); 0.1.0a4 shipped from it on November 18,
-2026 (D5). Wave 13 started from `main` after that preparation (#99);
-0.1.0a5 is prepared from what has merged (D6).
+2026 (D5). Wave 13 started from `main` after that preparation (#99) and is
+merged (through #111); 0.1.0a5 shipped from it on November 30, 2026 (D6).
+G6 merged after it (#112). Wave 14 starts from `main` once this plan merges.
 
 The remaining work, split into packages that separate sessions can run at the
 same time. Each package is sized for one session, names the files it may
@@ -53,7 +54,51 @@ experiments in [`implementation-status.md`](implementation-status.md).
   branch from that package's branch, and retarget the PR to `main` as soon as
   the base merges, before its branch is deleted.
 
-## At a glance: Wave 13
+## At a glance: Wave 14
+
+Wave 14 starts from `main` after G6 (#112). It takes ADR 0011's next step,
+builds the soak that its rollout needs, closes the one risk the 0.1.0a5 review
+left open, and ships the commit exports:
+
+- **Path listings that fail without a clear refusal (C25).** Past Git's
+  listing budget, a source-count check fails with a generic daemon error, and
+  possibly at daemon startup. The 0.1.0a5 notes describe a workaround.
+- **Claim-free first registration (G7).** ADR 0011's decision, built on G6's
+  provenance, behind a switch that ships off.
+- **A 24-hour soak (E5).** G8 needs one across ownership loss, watcher
+  pressure, publication and restart; E3's ran for one hour in the legacy
+  regime.
+- **Release 0.1.0a6 (D7).** Commit and branch exports (C23) are merged but
+  unreleased.
+
+| ID | Package | Lane | Size | Depends on | Hot files | Wave |
+| --- | --- | --- | --- | --- | --- | --- |
+| C25 | Path-listing budget overruns refuse clearly | Workspace | S | — | — | 14 (first) |
+| G7 | Claim-free first registration, behind a switch | Authority | L | G6 merged | service.py, app.py | 14 |
+| E5 | 24-hour multi-session soak | Reliability | M | — | — | 14 |
+| D7 | Release 0.1.0a6 | Operations | S | C25 merged | — | after C25 |
+
+**Wave 14, all at once:** C25, G7 and E5. D7 starts when C25 merges and
+includes whatever else has merged by then.
+
+**Shared files.** These overlaps are small; resolve them at merge time.
+
+- C25 and G7 both change `src/llm_cli/workspace/authority.py`: C25 the
+  source-listing refusal, G7 first registration. Start C25 first; it is small.
+- E5 adds G7's switch to the soak only if G7 has merged; otherwise G8 adds it.
+
+**Live work.** None. E2 was dropped on December 3, 2026. G8, the next live
+package, waits for G7 and E5.
+
+**After the wave.** G8 gathers ADR 0011's rollout evidence and changes the
+default only after you approve it. F4 stays closed (F6's no-go).
+
+**Starting a package.** Create its worktree as described above, for example
+`git worktree add -b wave14-c25 ../loupe-c25 origin/main`, and give the
+session: "Implement package C25 from `docs/parallel-work-plan.md` (Wave 14),
+following 'How to run packages in parallel'. Open one PR."
+
+## At a glance: Wave 13 (merged)
 
 Wave 13 starts from `main` after the 0.1.0a4 preparation (#99). The harness
 plan is fully implemented, so this wave draws on three other sources:
@@ -77,10 +122,10 @@ plan is fully implemented, so this wave draws on three other sources:
 | E2 | Live provider checks (*live*) | Reliability | S | your sign-in, by 2026-12-11 | — | 13 |
 | D6 | Release 0.1.0a5 | Operations | S | C24 merged | — | after C24 |
 
-**Status (2026-12-02).** C24 (#102), E4 (#104), G5 (#106) and C23 (#103, #111)
+**Status (2026-12-03).** C24 (#102), E4 (#104), G5 (#106) and C23 (#103, #111)
 are merged. F6 (#105, #109) completed its frozen local embedding comparison and
-recorded a conclusive **no-go** for F4. E2 has not run. D6 shipped 0.1.0a5
-(#108).
+recorded a conclusive **no-go** for F4. D6 shipped 0.1.0a5 (#108) on November
+30. E2 was dropped on December 3 without running.
 
 **Wave 13, all at once:** C24, C23, F6, E4, G5 and E2. No two of them share
 a hot file. Start C24 first if sessions are limited: it repairs behavior that
@@ -1768,6 +1813,49 @@ pins today's refusals and changes with them.
 - The recorded measurements justify each limit that remains.
 - The known-limit paragraph is removed from `docs/isolated-workspaces.md`.
 
+### C25. Path-listing budget overruns refuse clearly
+
+*Small. Start it first: G7 also changes `workspace/authority.py`.*
+
+**Why.** Every source count Loupe checks starts from one `git ls-files`
+listing: shared admission, isolated admission and clean handoff. The listing
+is bounded to 16 MiB of output and 30 seconds (`_passive` in
+`workspace/isolated.py`). Past either budget it raises an internal
+`_BudgetExceeded`, not an `LlmCoordError`, so the user gets a generic daemon
+error instead of a refusal. Long path names make this reachable below the
+100,000-path handoff limit: 100,000 paths averaging about 170 bytes exceed
+16 MiB. During startup recovery the exception may also escape and stop the
+daemon from starting; no test covers that yet. The 0.1.0a5 notes describe a
+workaround.
+
+**Scope.**
+
+- **Reproduce it in tests first.** Force the listing over each budget:
+  - at shared admission and at isolated admission;
+  - at a handoff during a task;
+  - at daemon startup, once with an open isolated session and once with an
+    in-flight shared execution.
+- **Refuse clearly.** `checkpoint_source_paths` turns the overrun into
+  `REPOSITORY_UNSAFE`, naming the budget (bytes or time) in the message and
+  details. Isolated admission refuses the same way.
+- **Stay retryable at handoff.** `_handoff` turns it into `recovery_error`,
+  as it does a count refusal, so startup recovery skips it and retries at the
+  next acquisition. It must not park shared executions or quarantine isolated
+  workspaces.
+- **Not included:** raising the budgets.
+
+**Files.** `src/llm_cli/workspace/authority.py`,
+`src/llm_cli/workspace/isolated.py`, `src/llm_cli/workspace/hydration.py`
+(only if the exception type has to move), `docs/isolated-workspaces.md`,
+`docs/implementation-status.md`, tests.
+
+**Done when.**
+- Each case above refuses with the budget named, and fails on `main` before
+  the change.
+- The startup tests leave the daemon running, with the isolated workspace and
+  the shared execution untouched.
+- D7's release notes replace 0.1.0a5's workaround paragraph.
+
 ## Lane D — operations
 
 Run D1 → D2 → D3 in one session, in order: they share `cli/app.py`.
@@ -1929,6 +2017,30 @@ from 0.1.0a4 on both Mac architectures.
 - **Tap.** `packaging/homebrew/publish.yml` matched the tap's `main` on
   2026-11-28, so the handoff needs no sync.
 
+### D7. Release 0.1.0a6
+
+**Why.** C23's commit and branch exports are merged but not released, and
+C25 repairs behavior that 0.1.0a5 ships with.
+
+**Scope.** As D6: version bump, release notes, the in-place upgrade check
+from 0.1.0a5 (E4's job), and the tap workflow comparison before tagging.
+Start after C25 merges. Include whatever else of Wave 14 has merged; do not
+wait for G7 or E5.
+
+- **Migrations.** 0.1.0a6 is the first release with control migrations 35
+  (commit exports) and 36 (registration provenance). The upgrade section
+  names both, and the stored 0.1.0a2 profile test keeps its floor at the
+  newest migration.
+- **Marker reader first.** 0.1.0a6 is the first release that reads G6's v3
+  first-registration marker. If G7 is included, its switch stays off, so no
+  0.1.0a6 writes one. Shipping the reader a release ahead of any writer means
+  a later release that writes v3 markers can roll back to 0.1.0a6 without
+  stranding those checkouts (ADR 0011, "Compatibility and rollback").
+
+**Done when.** The notes cover commit and branch exports, C25's refusals and
+both migrations, and after the `v0.1.0a6` tag the tap's workflow upgrades
+from 0.1.0a5 on both Mac architectures.
+
 ## Lane E — reliability
 
 ### E1. Stress test survives stalled CI runners
@@ -1966,6 +2078,9 @@ only if a check finds a bug, `docs/cli-harness-response-plan.md`.
   `provider_error: context_overflow`.
 - A repeated Anthropic request reports prompt-cache reads.
 - The results are recorded in the harness plan.
+
+**Dropped (2026-12-03).** The user dropped E2 before any live request ran.
+The harness below stays in `scripts/`; no live checks are planned.
 
 **Harness prepared (Wave 12); live checks pending credentials.**
 `scripts/provider_live_checks.py` defaults to availability-only status and
@@ -2057,6 +2172,44 @@ refusals, `docs/macos-releases.md`, the links named above.
   the PR records that run.
 - A release tag's `handoff` job does not start until the check has passed.
 - Adding a release is one table row, shown by a unit test with a second row.
+
+### E5. 24-hour multi-session soak
+
+*Runs on your Mac for a day, plugged in. No model calls.*
+
+**Why.** G8 needs a multi-session soak across ownership loss, watcher
+pressure, publication and restart before ADR 0011's default can change.
+E3's soak ran for one hour in the legacy regime, without watchers, a second
+profile or build output.
+
+**Scope.**
+
+- **Extend `scripts/soak.py`** with options for:
+  - a checkout cut over to `workspace` next to a legacy one;
+  - native file watchers on, with a burst of outside edits each cycle;
+  - an isolated process workspace that writes build output each cycle;
+  - ownership loss: idle releases, and a second disposable profile taking a
+    checkout over and handing it back;
+  - G7's first-registration switch, if G7 has merged (otherwise G8 adds it).
+- **Invariants.** E3's, plus:
+  - no checkout's regime or its origin changes unexpectedly;
+  - while watchers are healthy, an outside edit to a file a session read is
+    reported to that session;
+  - build output never reaches a publication.
+- **Run.** One 24-hour run with a recorded seed. Keep the Mac on AC power and
+  awake (`caffeinate -i`), and record `pmset -g log` sleep and wake events
+  with the result, so a sleep gap is not mistaken for a stall.
+- **Record** the run, its resource curves and any failure in
+  `docs/experiments/`.
+
+**Files.** `scripts/soak.py`, `tests/unit/test_soak.py`, `docs/experiments/`,
+`docs/implementation-status.md`.
+
+**Done when.**
+- A 24-hour run passes every invariant and resource bound, with its record
+  committed.
+- Each new pressure option has a negative control that makes the soak fail,
+  as E3's injected lost write does.
 
 ## Lane F — knowledge
 
@@ -2770,6 +2923,10 @@ production write paths remain strictly v1/v2 until G7.
 *After G6. Changes `daemon/service.py` and `cli/app.py`; run it alone on
 those hot files.*
 
+**Wave 14.** G6 merged (#112), including the v3 marker parser. G7 writes v3
+markers only with its switch on. Start it after C25, or resolve their
+`workspace/authority.py` overlap at merge time.
+
 **Why.** This is ADR 0011's decision itself: a verified new checkout starts
 in `workspace`.
 
@@ -2807,8 +2964,7 @@ tests.
 
 ### G8. Rollout evidence and the default change (*live*)
 
-*After G7 and a multi-session soak (see Later). The live part needs your
-sign-in.*
+*After G7 and E5's soak. The live part needs your sign-in.*
 
 **Why.** ADR 0011 gates the default by release, after recorded evidence and
 your approval.
@@ -2844,16 +3000,14 @@ default, `docs/implementation-status.md`.
 
 ## Later
 
-Wave 13 takes commit and branch exports (C23) from the earlier list. These
-remain outside it:
+Wave 13 took commit and branch exports (C23) from the earlier list, and Wave
+14 takes the multi-session soak (E5). These remain outside both:
 
 - **F4, the `sqlite-vec` accelerator and opt-in task memory.** Closed by F6's
   **no-go** gate (November 29, 2026) until the user asks for semantic search.
 - **Pull requests as exports** (§16.6's later integration adapter), after
   C23. Pushing to a remote needs credentials that only the user provides.
 - **Importing a bundle.** C22 writes bundles; nothing reads one back.
-- **A 24-hour multi-session soak** with watcher and build-output pressure
-  (Phase 13). E3's longest recorded run is one hour.
 - **External drivers** (Phase 10): the `chat -- COMMAND` wrapper that lets
   another agent CLI coordinate through Loupe, and context-packet
   acknowledgement before each managed write.
@@ -2861,4 +3015,4 @@ remain outside it:
   natural tasks; a bigger run costs real tokens and waits for a reason to
   expect a different answer.
 - **Cost estimates in `/usage`.** The harness plan left them out.
-- **G6–G8**, the implementation of the accepted ADR 0011, after Wave 13.
+- **G8**, ADR 0011's rollout evidence and default change, after G7 and E5.
