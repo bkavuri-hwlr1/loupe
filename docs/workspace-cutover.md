@@ -7,15 +7,35 @@ remove its history. Explicit cutover advances one physical checkout through
 that restores legacy editing authority or deletes the new execution ledger.
 [ADR 0010](adr/0010-cross-profile-publication-authority.md) defines the contract.
 
-[ADR 0011](adr/0011-claim-free-start-for-new-checkouts.md) (accepted, not yet
-implemented) describes starting new checkouts in `workspace` without a cutover.
+[ADR 0011](adr/0011-claim-free-start-for-new-checkouts.md) defines starting
+provably new checkouts directly in `workspace` without a cutover. That path is
+available behind an opt-in switch (`workspace_claim_free_first_registration`,
+off by default): set `[workspace] claim_free_first_registration = true` in
+`config.toml` or run `loupe config set workspace.claim_free_first_registration true`.
+With the switch off, behavior is unchanged and no v3 markers are written. With
+the switch on, the first editable acquisition acquires `maintenance.lock` then
+`ownership.lock` (ADR 0010 order), classifies the checkout through the G6
+registration-provenance inventory, journals `first-registration.json` before
+enabling tasks, and writes a v3 marker (`regime_origin = "first_registration"`).
+Any checkout with existing legacy evidence or any non-`new` classification keeps
+`legacy` (or blocks on recovery/conflict). Disabling the switch again restores
+legacy defaults for future new checkouts while continuing to operate existing v3
+first-registration checkouts cleanly.
 
-In `workspace`, coding tasks use durable workspace executions and advisory
-intents without legacy editing claims. Sessionless `loupe run` creates a durable
-one-shot shared session; its conversation and history remain inspectable after
-it settles and closes. An unresolved publication/recovery state keeps that
-session available for recovery instead of closing it early. Interactive chats
-retain their existing shared or isolated workspace choice.
+In `workspace` (whether cut over or initialized via first registration), coding
+tasks use durable workspace executions and advisory intents without legacy
+editing claims. Sessionless `loupe run` creates a durable one-shot shared
+session; its conversation and history remain inspectable after it settles and
+closes. An unresolved publication/recovery state keeps that session available for
+recovery instead of closing it early. Interactive chats retain their existing
+shared or isolated workspace choice. `--claim-only`, `--exclusive`,
+`--fixture-write`, and non-shared-capable drivers refuse with
+`EXECUTION_CONTRACT_UNSUPPORTED` before creating any task, session, claim,
+waiter, or fence. `loupe workspace status` and `loupe workspace cutover
+plan|status|export` report `regime_origin` (`legacy`, `cutover`, or
+`first_registration`) and `first_registration_id`; `cutover apply`, `resume`,
+and `recovery` on a first-registration checkout report that it is already
+initialized without creating a migration intent.
 
 ## Preview every mapping before applying
 
