@@ -8,7 +8,8 @@ at #72 and shipped in 0.1.0a3 (through #85). Wave 12 started from `main` at
 #86 and is merged (through #95); 0.1.0a4 shipped from it on November 18,
 2026 (D5). Wave 13 started from `main` after that preparation (#99) and is
 merged (through #111); 0.1.0a5 shipped from it on November 30, 2026 (D6).
-G6 merged after it (#112). Wave 14 starts from `main` once this plan merges.
+G6 merged after it (#112). Wave 14 started from `main` after #113; 0.1.0a6 is
+prepared from C23, G6 and C25 (D7).
 
 The remaining work, split into packages that separate sessions can run at the
 same time. Each package is sized for one session, names the files it may
@@ -77,6 +78,11 @@ left open, and ships the commit exports:
 | G7 | Claim-free first registration, behind a switch | Authority | L | G6 merged | service.py, app.py | 14 |
 | E5 | 24-hour multi-session soak | Reliability | M | — | — | 14 |
 | D7 | Release 0.1.0a6 | Operations | S | C25 merged | — | after C25 |
+
+**Status (2026-12-04).** C25 (#114) implements clear path-listing budget
+refusals. D7 prepares 0.1.0a6 stacked on C25, covering C23 (#111), G6 (#112),
+F6's no-go (#109), E2's drop (#113) and C25 (#114). G7 and E5 remain in
+progress and are not included in 0.1.0a6.
 
 **Wave 14, all at once:** C25, G7 and E5. D7 starts when C25 merges and
 includes whatever else has merged by then.
@@ -2057,6 +2063,30 @@ wait for G7 or E5.
 **Done when.** The notes cover commit and branch exports, C25's refusals and
 both migrations, and after the `v0.1.0a6` tag the tap's workflow upgrades
 from 0.1.0a5 on both Mac architectures.
+
+**Prepared.**
+
+- **Version.** `0.1.0a6` in `pyproject.toml`, `src/llm_cli/__init__.py` and
+  `uv.lock`. Adds control migrations 35 (`durable_commit_export_intents`) and
+  36 (`checkout_registration_provenance`); the stored 0.1.0a2 profile test
+  keeps its floor at migration 36.
+- **Contents.** C23 adds explicit Git commit and local branch exports
+  (`--format commit`, `--branch`, `--onto`, `--message`). G6 adds durable
+  registration provenance, account-wide legacy inventory, fail-closed six-case
+  classification, and the v3 first-registration marker reader while refusing
+  all v3 writes (shipping the reader a release ahead of any writer per ADR
+  0011). C25 makes Git path-listing budget overruns refuse clearly and never
+  block daemon startup. F6 recorded a conclusive no-go for F4, and E2 was
+  dropped. G7 and E5 are not included.
+- **Upgrade check.** E4's job upgrades from 0.1.0a5 on every pull request.
+  It also passed locally on 2026-12-04 against this candidate (upgrading
+  schema 34 → 36).
+- **Release notes.** [`release-notes/0.1.0a6.md`](release-notes/0.1.0a6.md),
+  replacing 0.1.0a5's generic-error workaround paragraph and pointing
+  [`release-notes/0.1.0a5.md`](release-notes/0.1.0a5.md#if-a-checkout-stopped-accepting-tasks)
+  at it.
+- **Tap.** `packaging/homebrew/publish.yml` matched the tap's `main` on
+  2026-12-04, so the handoff needs no sync.
 
 ## Lane E — reliability
 

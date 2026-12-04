@@ -1450,8 +1450,16 @@ Wave 14 is in progress in [`parallel-work-plan.md`](parallel-work-plan.md#at-a-g
 C25 (clear refusals when Git's path listing exceeds its 16 MiB byte or
 30-second time budget, keeping handoffs retryable so daemon startup leaves open
 isolated workspaces and in-flight shared executions untouched) is implemented;
-claim-free first registration behind a switch (G7), a 24-hour multi-session
-soak (E5), and 0.1.0a6 with commit and branch exports (D7) remain.
+claim-free first registration behind a switch (G7) and a 24-hour multi-session
+soak (E5) remain.
+
+0.1.0a6 is prepared from C23, G6, and C25 (stacked on C25's branch); see its
+[release notes](release-notes/0.1.0a6.md). It ships commit and branch exports
+(control migration 35), registration provenance, legacy inventory, and the v3
+first-registration marker reader ahead of any writer (control migration 36; no
+0.1.0a6 writes v3 markers), and C25's clear path-listing budget refusals. A
+profile built by the unmodified 0.1.0a5 source upgraded in place across
+migrations 35–36 and kept working (D7). G7 and E5 are not included.
 
 The full phased design remains in
 [`llm-cli-implementation-plan.md`](llm-cli-implementation-plan.md).
