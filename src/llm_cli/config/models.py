@@ -71,6 +71,10 @@ class Settings:
     # Native file-change watchers narrow outside-edit and isolated safe-point
     # scans: "auto" where supported, "off" keeps periodic scans only.
     workspace_watchers: str = "auto"
+    # ADR 0011 development switch: start demonstrably new physical checkouts in
+    # the claim-free workspace regime at first registration. Ships off until
+    # G8 rollout evidence is approved.
+    workspace_claim_free_first_registration: bool = False
     knowledge_index: str = "off"
     agent_provider: str = "anthropic"
     agent_model: str | None = None

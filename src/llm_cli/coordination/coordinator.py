@@ -456,6 +456,16 @@ class RepositoryCoordinator:
         activated: list[ClaimRecord] = []
         for key in keys:
             with self._transaction() as connection:
+                if (
+                    not legacy_activation_allowed(connection, key)
+                    and connection.execute(
+                        "SELECT 1 FROM claims WHERE repo_key = ? "
+                        "AND state IN ('queued', 'active_work') LIMIT 1",
+                        (key,),
+                    ).fetchone()
+                    is None
+                ):
+                    continue
                 effective_now = self._effective_now(connection, key, timestamp)
                 expired = self._expire_stale(connection, key, effective_now)
                 expired_claims.extend(item[0] for item in expired)

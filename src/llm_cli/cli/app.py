@@ -790,9 +790,25 @@ def _cutover_plan_text(value: Any) -> str:
         f"Regime: {label(value.get('regime'))}; "
         f"generation: {label(value.get('generation'))}; "
         f"ready: {label(value.get('ready'))}",
-        f"Checkpoint: {label(value.get('checkpoint'))}",
-        f"Mappings ({len(groups['mappings'])}):",
     ]
+    if value.get("regime_origin") is not None:
+        origin_line = f"Origin: {label(value.get('regime_origin'))}"
+        if value.get("first_registration_id") is not None:
+            origin_line += (
+                f"; first registration: {label(value.get('first_registration_id'))}"
+            )
+        lines.append(origin_line)
+    if value.get("already_initialized"):
+        lines.append(
+            f"Status: already initialized in {label(value.get('regime'))} regime; "
+            "no conversion pending."
+        )
+    lines.extend(
+        (
+            f"Checkpoint: {label(value.get('checkpoint'))}",
+            f"Mappings ({len(groups['mappings'])}):",
+        )
+    )
     for mapping in groups["mappings"]:
         provenance = mapping.get("provenance")
         if isinstance(provenance, list):

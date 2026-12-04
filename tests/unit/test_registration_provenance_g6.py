@@ -291,32 +291,54 @@ def test_v3_marker_read_paths_and_tombstone_protection_without_writing_v3(
         assert classified.marker_version == 3
         assert classified.first_registration_id == "first_reg_0001"
 
-        # G6 must NEVER write v3 markers and must NEVER downgrade v3 to v1.
-        with pytest.raises(LlmCoordError) as refused:
-            auth.acquire(repo)
-        assert refused.value.code is ErrorCode.CHECKOUT_FOREIGN_RECOVERY_REQUIRED
-        assert private_read(checkout_dir / "marker.json") == v3
+        # Acquiring an existing clean v3 marker adopts it cleanly (even with
+        # the first-registration switch off, per ADR 0011 compatibility) and
+        # must NEVER downgrade v3 to v1/v2.
+        with auth.pin(repo):
+            adopted = private_read(checkout_dir / "marker.json")
+            assert adopted is not None
+            assert adopted["version"] == MARKER_VERSION_FIRST_REGISTRATION
+            assert adopted["regime"] == "workspace"
+            assert adopted["regime_origin"] == "first_registration"
+            assert adopted["first_registration_id"] == "first_reg_0001"
+            assert adopted["generation"] == v3["generation"] + 1
+            assert adopted["owner_profile"] == "observer"
+            assert adopted["decided_by_profile"] == "creator"
+        auth.close()
         with auth.store.connection() as connection:
             assert (
                 connection.execute(
                     "SELECT count(*) FROM authority_checkouts"
                 ).fetchone()[0]
-                == 0
+                == 1
             )
+            regime_row = connection.execute(
+                "SELECT regime, regime_origin, first_registration_id "
+                "FROM checkout_regimes WHERE physical_key=?",
+                (key,),
+            ).fetchone()
+            assert regime_row is not None
+            assert regime_row["regime"] == "workspace"
+            assert regime_row["regime_origin"] == "first_registration"
+            assert regime_row["first_registration_id"] == "first_reg_0001"
 
         # Moving a v3 checkout classifies as moved and prune preserves tombstone.
         moved = tmp_path / "moved-v3"
         repo.rename(moved)
         assert auth.classify_checkout(moved).classification == "moved"
-        rec = auth.records(
-            prune=True,
-            apply=True,
-            include_unrecorded=True,
-            include_other_profiles=True,
-        )["records"][0]
-        assert rec["reason"] == "regime_tombstone"
-        assert not rec["removed"]
-        assert (checkout_dir / "marker.json").exists()
+        other = _profile_authority(tmp_path, "other", authority_root=auth.root)
+        try:
+            rec = other.records(
+                prune=True,
+                apply=True,
+                include_unrecorded=True,
+                include_other_profiles=True,
+            )["records"][0]
+            assert rec["reason"] == "regime_tombstone"
+            assert not rec["removed"]
+            assert (checkout_dir / "marker.json").exists()
+        finally:
+            other.close()
     finally:
         auth.close()
 

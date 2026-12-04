@@ -222,6 +222,9 @@ class DaemonService:
             boot_id,
             paths.socket,
             root=authority_root,
+            claim_free_first_registration=(
+                settings.workspace_claim_free_first_registration
+            ),
         )
         self.store.authority = self.physical_authority
         self.cutovers = CutoverManager(self.store, self.physical_authority)
@@ -1764,6 +1767,11 @@ class DaemonService:
                 ]
         return {
             "format": "loupe.legacy-metadata.v1",
+            "regime": plan["regime"],
+            "regime_origin": plan["regime_origin"],
+            "first_registration_id": plan["first_registration_id"],
+            "already_initialized": plan["already_initialized"],
+            "pending_conversion": plan["pending_conversion"],
             "checkpoint": plan["checkpoint"],
             "mappings": mappings,
             "tasks": tasks,
@@ -1787,25 +1795,51 @@ class DaemonService:
             target=target,
             coordinate_by_remote=coordinate_by_remote,
         )
-        record = self.store.register_repository(
-            repo_key=info.repo_key,
-            display_name=info.display_name,
-            git_common_dir=str(info.common_git_dir),
-            main_worktree_path=str(info.main_worktree),
-            target_ref=info.target_ref,
-            profile_id=self.paths.profile_id,
-            remote_identity=info.normalized_remote,
-            object_format=info.object_format,
-            integration_adapter=info.integration_adapter,
-            coordination_mode=self.settings.coordination_mode,
-            path_case_insensitive=info.path_case_insensitive,
-            coordinate_by_remote=coordinate_by_remote,
-        )
-        checkout = self.store.ensure_checkout(
-            repository=record,
-            canonical_path=str(info.worktree.resolve()),
-            git_common_dir=str(info.common_git_dir.resolve()),
-        )
+        canonical_root = info.worktree.resolve()
+
+        def register_local() -> tuple[RepositoryRecord, CheckoutRecord]:
+            registered = self.store.register_repository(
+                repo_key=info.repo_key,
+                display_name=info.display_name,
+                git_common_dir=str(info.common_git_dir),
+                main_worktree_path=str(info.main_worktree),
+                target_ref=info.target_ref,
+                profile_id=self.paths.profile_id,
+                remote_identity=info.normalized_remote,
+                object_format=info.object_format,
+                integration_adapter=info.integration_adapter,
+                coordination_mode=self.settings.coordination_mode,
+                path_case_insensitive=info.path_case_insensitive,
+                coordinate_by_remote=coordinate_by_remote,
+            )
+            ensured = self.store.ensure_checkout(
+                repository=registered,
+                canonical_path=str(canonical_root),
+                git_common_dir=str(info.common_git_dir.resolve()),
+            )
+            return registered, ensured
+
+        if self.settings.workspace_claim_free_first_registration and (
+            self.physical_authority.needs_first_registration(canonical_root)
+        ):
+            try:
+                with self.physical_authority.pin(canonical_root):
+                    record, checkout = register_local()
+                    self.physical_authority.sync_local_checkout_binding(
+                        canonical_root, checkout.checkout_id
+                    )
+            except LlmCoordError as exc:
+                if (
+                    exc.code is ErrorCode.CHECKOUT_OWNED_BY_OTHER_PROFILE
+                    and not self.physical_authority.needs_first_registration(
+                        canonical_root
+                    )
+                ):
+                    record, checkout = register_local()
+                else:
+                    raise
+        else:
+            record, checkout = register_local()
         return {
             **asdict(record),
             "checkout": asdict(checkout),
@@ -2142,6 +2176,7 @@ class DaemonService:
             self.store.ensure_shared_workspace, checkout
         )
         sessions = self.store.list_sessions(checkout_id=checkout.checkout_id)
+        authority_status = self.physical_authority.status(Path(checkout.canonical_path))
         return {
             "workspace": asdict(workspace),
             "checkout": asdict(checkout),
@@ -2151,7 +2186,10 @@ class DaemonService:
                 if session.state in {"active", "opening"}
             ),
             "guarantees": _WORKSPACE_GUARANTEES,
-            "authority": self.physical_authority.status(Path(checkout.canonical_path)),
+            "regime": authority_status.get("regime", "legacy"),
+            "regime_origin": authority_status.get("regime_origin", "legacy"),
+            "first_registration_id": authority_status.get("first_registration_id"),
+            "authority": authority_status,
         }
 
     async def _workspace_read_file(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -2566,13 +2604,33 @@ class DaemonService:
             )
         claim_free = regime["regime"] == "workspace"
         one_shot = False
-        if claim_free and (params.get("claim_only") or params.get("fixture_writes")):
+        exclusive_requested = (
+            params.get("exclusive") is True
+            or params.get("scheduling_mode") == "exclusive"
+        )
+        if claim_free and (
+            params.get("claim_only")
+            or exclusive_requested
+            or params.get("fixture_writes")
+        ):
             raise LlmCoordError(
                 ErrorCode.EXECUTION_CONTRACT_UNSUPPORTED,
-                "claim and fixture/ref workflows require a legacy checkout; "
-                "inspect or export retained legacy work here",
+                "claim, exclusive reservation, and fixture/ref workflows require "
+                "a legacy checkout; inspect or export retained legacy work here",
                 {"current_regime": "workspace", "required_contract": "legacy"},
             )
+        if claim_free:
+            driver_caps = self.drivers.capabilities(CodingAgentHarness.name)
+            if driver_caps is None or not (
+                driver_caps.shared_workspace
+                and driver_caps.resumable
+                and driver_caps.enforces_scope
+            ):
+                raise LlmCoordError(
+                    ErrorCode.EXECUTION_CONTRACT_UNSUPPORTED,
+                    "driver does not support workspace execution",
+                    {"current_regime": "workspace", "required_contract": "legacy"},
+                )
         if claim_free and session_id is None:
             prior_task = self.store.get_task(str(params.get("task_id", "")))
             prior_recipe = (
@@ -2858,16 +2916,18 @@ class DaemonService:
                 inspect_repository,
                 Path(workspace.canonical_path),
                 profile_id=self.paths.profile_id,
+                target=repository.target_ref,
+            )
+            normalized_scopes = normalize_scopes(
+                scopes,
+                case_insensitive_filesystem=requested_checkout.path_case_insensitive,
             )
             execution = existing or self.store.create_workspace_execution(
                 task_id=task.task_id,
                 attempt=task.attempt,
                 session_id=session.session_id,
                 workspace_id=workspace.workspace_id,
-                scopes=normalize_scopes(
-                    scopes,
-                    case_insensitive_filesystem=requested_checkout.path_case_insensitive,
-                ),
+                scopes=normalized_scopes,
                 physical_key=str(regime["physical_key"]),
                 regime_generation=int(regime["generation"]),
                 driver=driver.name,
@@ -2875,6 +2935,24 @@ class DaemonService:
                 base_oid=source.base_oid,
                 boot_id=self.boot_id,
             )
+            if existing is None and normalized_scopes and session.state == "active":
+                active_intents = self.store.list_session_intents(
+                    checkout_id=session.checkout_id, active_only=True
+                )
+                current_intent = next(
+                    (
+                        item
+                        for item in active_intents
+                        if item.session_id == session.session_id
+                    ),
+                    None,
+                )
+                if current_intent is None or current_intent.paths != normalized_scopes:
+                    self.store.set_session_intent(
+                        session.session_id,
+                        paths=normalized_scopes,
+                        summary=task.title[:200],
+                    )
             assert launch is not None
             if execution.state in {"published", "failed", "operator_attention"}:
                 return {

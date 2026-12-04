@@ -117,12 +117,23 @@ def load_settings(path: Path, *, profile_id: str = "default") -> Settings:
             ErrorCode.CONFIG_INVALID, 'knowledge.index must be "off" or "lexical"'
         )
     workspace = _table(data, "workspace")
-    if set(workspace) - {"watchers"}:
-        raise _unknown("workspace", set(workspace) - {"watchers"})
+    if set(workspace) - {"watchers", "claim_free_first_registration"}:
+        raise _unknown(
+            "workspace", set(workspace) - {"watchers", "claim_free_first_registration"}
+        )
     watchers = workspace.get("watchers", settings.workspace_watchers)
     if not isinstance(watchers, str) or watchers not in {"auto", "off"}:
         raise LlmCoordError(
             ErrorCode.CONFIG_INVALID, 'workspace.watchers must be "auto" or "off"'
+        )
+    claim_free_first_registration = workspace.get(
+        "claim_free_first_registration",
+        settings.workspace_claim_free_first_registration,
+    )
+    if not isinstance(claim_free_first_registration, bool):
+        raise LlmCoordError(
+            ErrorCode.CONFIG_INVALID,
+            "workspace.claim_free_first_registration must be true or false",
         )
     if set(core) - _CORE_KEYS:
         raise _unknown("core", set(core) - _CORE_KEYS)
@@ -232,6 +243,7 @@ def load_settings(path: Path, *, profile_id: str = "default") -> Settings:
         "refuse_staged_paths": refuse_staged_paths,
         "knowledge_index": knowledge_index,
         "workspace_watchers": watchers,
+        "workspace_claim_free_first_registration": claim_free_first_registration,
         "agent_provider": provider,
         "agent_model": model,
         "agent_commands": commands,
