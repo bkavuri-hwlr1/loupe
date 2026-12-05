@@ -1563,3 +1563,48 @@ lost-write control. No model API calls or credentials were used.
   hydration admission and 100,000-file isolated capture were refused in E3.
   C18 now admits the measured 20,000/50,000-file fixtures while retaining the
   100,000-file refusal; see [its record](experiments/isolated-admission-c18-2026-10-30.md).
+
+## Wave 14 E5: 24-hour multi-session soak harness (December 4, 2026)
+
+E5 extends `scripts/soak.py` and `tests/unit/test_soak.py` for ADR 0011's
+rollout evidence (G8), with no model API calls or credentials. Its
+[runbook and Linux VM smoke record](experiments/soak-e5-2026-12-04.md) covers:
+
+- **Harness pressures, invariants, and negative controls (complete):**
+  `--cutover-checkout` (a `workspace`-regime checkout next to `legacy`,
+  checking that no checkout's regime, `regime_origin`, generation, contract, or
+  durable provenance changes unexpectedly; negative control
+  `--inject-regime-change`), `--watchers` (native file watchers with
+  outside-edit bursts verifying every read file change reaches its session
+  while watchers are healthy; negative control `--inject-missed-watch-event`),
+  `--isolated-process` (managed build process writing ignored `build/` output
+  each cycle and verifying build output never reaches any publication,
+  checkout, or recovery archive; negative control `--inject-build-leak`), and
+  `--ownership-loss` (idle releases and a second disposable profile `soak-peer`
+  taking over alternating checkouts and handing them back with `history_gap`
+  notices; negative control `--inject-ownership-hold`). `--all-pressures`
+  enables all four. G7's first-registration switch is not merged yet and is
+  left for G8. Seed recording, per-cycle `.samples.jsonl` resource curves,
+  `clock_gaps`, and macOS `pmset -g log` sleep/wake capture/attachment
+  (`--power-log auto`, `--pmset-log`, `--require-ac-power`) are implemented.
+- **Linux VM smoke validation (passed; not the 24-hour Mac soak):** a 4-minute
+  (252.98 s active, 8 cycles, 3 daemon restarts) all-pressures run passed every
+  invariant and original resource bound (`5.92 MiB` DB peak, `5.65 KiB`
+  candidates, `17` FDs, `11` threads, `51.4 MiB` RSS, `1,818 ms` RPC p99,
+  `96/96` watched edits reported with `0` polling/losses, `8` private build
+  outputs with `0` leaks, `3` idle releases, `2` peer takeovers/handbacks
+  across both checkouts, and complete disposable-root cleanup); see
+  [soak-smoke-e5-2026-12-04.json](experiments/soak-smoke-e5-2026-12-04.json).
+- **Baseline product defect recorded:** during `--cutover-checkout` validation,
+  `DaemonService._task_run` (`src/llm_cli/daemon/service.py:2857-2861`) failed
+  isolated tasks on a cutover (`workspace`) checkout with `LlmCoordError: a
+  target ref is required when the repository HEAD is detached` because it calls
+  `inspect_repository` on the detached isolated worktree path rather than the
+  primary checkout. E5 stays inside its package files, exercises
+  `workspace-shared` on the cutover checkout alongside `shared` + `isolated`
+  (with `--isolated-process`) on `legacy`, and tracks the fix for G7/follow-up
+  so `workspace-isolated` can be added before G8.
+- **24-hour macOS soak (pending):** must be run plugged in on the developer's
+  Mac with `caffeinate -i` and `pmset -g log` capture using the exact command
+  in the [E5 runbook](experiments/soak-e5-2026-12-04.md#24-hour-macos-runbook-pending-execution-on-developers-mac).
+
