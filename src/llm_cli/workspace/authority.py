@@ -73,6 +73,7 @@ _REGIME_RANKS = {"legacy": 0, "transition": 1, "workspace": 2}
 MARKER_VERSION_LEGACY = 1
 MARKER_VERSION_CUTOVER = 2
 MARKER_VERSION_FIRST_REGISTRATION = 3
+FIRST_REGISTRATION_JOURNAL_VERSION = 1
 PROVENANCE_VERSION = 1
 INVENTORY_VERSION = 1
 INVENTORY_MAX_BYTES = 4 * 1024 * 1024
@@ -83,6 +84,21 @@ CheckoutClassificationKind = Literal[
     "old", "missing", "moved", "pruned", "new", "ambiguous"
 ]
 
+_FIRST_REGISTRATION_JOURNAL_KEYS = frozenset(
+    {
+        "version",
+        "physical_key",
+        "binding",
+        "first_registration_id",
+        "regime",
+        "regime_origin",
+        "regime_generation",
+        "decided_at",
+        "decided_by_profile",
+        "decided_by_database_instance_id",
+        "canonical_path",
+    }
+)
 _V3_MARKER_KEYS = frozenset(
     {
         "version",
@@ -525,6 +541,127 @@ def build_first_registration_marker(
     return payload
 
 
+def parse_first_registration_journal(
+    raw: dict[str, Any],
+    *,
+    expected_key: str | None = None,
+    expected_binding: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate a checksummed on-disk first-registration decision journal."""
+    if not isinstance(raw, dict):
+        raise recovery_error("first-registration journal is not an object")
+    if set(raw.keys()) != _FIRST_REGISTRATION_JOURNAL_KEYS:
+        raise recovery_error("first-registration journal has invalid structure")
+    version = raw.get("version")
+    physical_key = raw.get("physical_key")
+    binding = raw.get("binding")
+    first_registration_id = raw.get("first_registration_id")
+    regime = raw.get("regime")
+    regime_origin = raw.get("regime_origin")
+    regime_generation = raw.get("regime_generation")
+    decided_at = raw.get("decided_at")
+    decided_by_profile = raw.get("decided_by_profile")
+    decided_by_db = raw.get("decided_by_database_instance_id")
+    canonical_path = raw.get("canonical_path")
+    if (
+        version != FIRST_REGISTRATION_JOURNAL_VERSION
+        or not _is_hex64(physical_key)
+        or not _valid_binding(binding)
+        or _binding_physical_key(cast(dict[str, Any], binding)) != physical_key
+        or not isinstance(first_registration_id, str)
+        or not (1 <= len(first_registration_id) <= 128)
+        or regime != "workspace"
+        or regime_origin != "first_registration"
+        or type(regime_generation) is not int
+        or regime_generation <= 0
+        or type(decided_at) is not int
+        or decided_at < 0
+        or not isinstance(decided_by_profile, str)
+        or not decided_by_profile
+        or not isinstance(decided_by_db, str)
+        or not decided_by_db
+        or not isinstance(canonical_path, str)
+        or not Path(canonical_path).is_absolute()
+    ):
+        raise recovery_error("first-registration journal is corrupt or unsupported")
+    if (expected_key is not None and physical_key != expected_key) or (
+        expected_binding is not None and binding != expected_binding
+    ):
+        raise LlmCoordError(
+            ErrorCode.CHECKOUT_IDENTITY_CHANGED,
+            "first-registration journal identity does not match physical checkout",
+        )
+    return dict(raw)
+
+
+def build_first_registration_journal(
+    *,
+    physical_key: str,
+    binding: dict[str, Any],
+    first_registration_id: str,
+    decided_at: int,
+    decided_by_profile: str,
+    decided_by_database_instance_id: str,
+    canonical_path: str,
+    regime_generation: int = 1,
+) -> dict[str, Any]:
+    """Construct and validate a durable first-registration decision journal."""
+    payload: dict[str, Any] = {
+        "version": FIRST_REGISTRATION_JOURNAL_VERSION,
+        "physical_key": physical_key,
+        "binding": binding,
+        "first_registration_id": first_registration_id,
+        "regime": "workspace",
+        "regime_origin": "first_registration",
+        "regime_generation": regime_generation,
+        "decided_at": decided_at,
+        "decided_by_profile": decided_by_profile,
+        "decided_by_database_instance_id": decided_by_database_instance_id,
+        "canonical_path": canonical_path,
+    }
+    return parse_first_registration_journal(
+        payload, expected_key=physical_key, expected_binding=binding
+    )
+
+
+def _first_registration_checkpoint(decision: dict[str, Any]) -> str:
+    """Deterministic 64-hex digest of an immutable first-registration decision."""
+    return hashlib.sha256(
+        encode(
+            {
+                "version": FIRST_REGISTRATION_JOURNAL_VERSION,
+                "physical_key": decision["physical_key"],
+                "first_registration_id": decision["first_registration_id"],
+                "regime": "workspace",
+                "regime_origin": "first_registration",
+                "regime_generation": decision["regime_generation"],
+                "decided_at": decision["decided_at"],
+                "decided_by_profile": decision["decided_by_profile"],
+                "decided_by_database_instance_id": decision[
+                    "decided_by_database_instance_id"
+                ],
+            }
+        )
+    ).hexdigest()
+
+
+def _first_registration_decision_matches(
+    left: dict[str, Any], right: dict[str, Any]
+) -> bool:
+    keys = (
+        "physical_key",
+        "binding",
+        "first_registration_id",
+        "regime",
+        "regime_origin",
+        "regime_generation",
+        "decided_at",
+        "decided_by_profile",
+        "decided_by_database_instance_id",
+    )
+    return all(left.get(key) == right.get(key) for key in keys)
+
+
 def parse_provenance_record(
     raw: dict[str, Any], *, expected_key: str | None = None
 ) -> CheckoutProvenance:
@@ -837,6 +974,8 @@ def _marker_regime(marker: dict[str, Any] | None) -> dict[str, Any]:
             "generation": 0,
             "intent_id": None,
             "checkpoint": None,
+            "regime_origin": "legacy",
+            "first_registration_id": None,
         }
     if marker.get("version") == MARKER_VERSION_FIRST_REGISTRATION:
         return {
@@ -852,6 +991,8 @@ def _marker_regime(marker: dict[str, Any] | None) -> dict[str, Any]:
         "generation": marker["regime_generation"],
         "intent_id": marker["regime_intent_id"],
         "checkpoint": marker["regime_checkpoint"],
+        "regime_origin": "cutover",
+        "first_registration_id": None,
     }
 
 
@@ -1265,6 +1406,8 @@ class PhysicalAuthority:
         *,
         root: Path | None = None,
         profile_roots: Sequence[Path] | None = None,
+        claim_free_first_registration: bool = False,
+        first_registration_fault: Callable[[str], None] | None = None,
     ) -> None:
         self.store, self.profile, self.boot_id, self.socket = (
             store,
@@ -1275,6 +1418,10 @@ class PhysicalAuthority:
         self._production_root = root is None
         self.root = account_authority_root() if root is None else root
         self._profile_roots: tuple[Path, ...] = tuple(profile_roots or ())
+        self.claim_free_first_registration = bool(claim_free_first_registration)
+        self._first_registration_fault: Callable[[str], None] = (
+            first_registration_fault or (lambda _stage: None)
+        )
         self.installation = InstallationIdentity(store)
         self._lock = threading.RLock()
         # Observers run inside SQLite writer transactions. Never access SQLite
@@ -1287,6 +1434,9 @@ class PhysicalAuthority:
 
     def _directory(self, key: str) -> Path:
         return self.root / "checkouts" / key
+
+    def _first_registration_path(self, key: str) -> Path:
+        return self._directory(key) / "first-registration.json"
 
     def _provenance_path(self, key: str) -> Path:
         return self.root / "provenance" / f"{key}.json"
@@ -1649,6 +1799,14 @@ class PhysicalAuthority:
                 raise recovery_error("authority regime ownership changed")
         else:
             marker = private_read(self._directory(physical.key) / "marker.json")
+        fr_raw = private_read(self._first_registration_path(physical.key))
+        fr_journal = (
+            parse_first_registration_journal(
+                fr_raw, expected_key=physical.key, expected_binding=physical.binding
+            )
+            if fr_raw is not None
+            else None
+        )
         if any(
             row["physical_key"] != physical.key
             or row["binding_json"] != encode(physical.binding).decode()
@@ -1659,6 +1817,12 @@ class PhysicalAuthority:
                 "registered physical checkout identity changed",
             )
         binding = bindings[0] if bindings else None
+        if fr_journal is not None and marker is None:
+            raise recovery_error(
+                "first-registration decision requires replay",
+                owner_profile=fr_journal["decided_by_profile"],
+                journal_locator=fr_journal["first_registration_id"],
+            )
         if marker is None and binding is not None:
             raise recovery_error("authority marker is missing")
         if marker is not None and (
@@ -1673,15 +1837,61 @@ class PhysicalAuthority:
             )
         ):
             raise recovery_error("authority regime marker cannot be verified")
-        observed = {"physical_key": physical.key, **_marker_regime(marker)}
         if (
-            recorded is not None
-            and _REGIME_RANKS[recorded["regime"]] > _REGIME_RANKS[observed["regime"]]
+            fr_journal is not None
+            and marker is not None
+            and (
+                marker.get("version") != MARKER_VERSION_FIRST_REGISTRATION
+                or not _first_registration_decision_matches(fr_journal, marker)
+            )
         ):
-            # A durable cutover intent closes legacy admission before
-            # its marker advances. Until the marker catches up, every
-            # gate treats that pending conversion as transition.
-            observed["regime"] = "transition"
+            raise recovery_error(
+                "first-registration journal conflicts with authority marker"
+            )
+        observed = {"physical_key": physical.key, **_marker_regime(marker)}
+        if recorded is not None:
+            rec_columns = frozenset(recorded.keys())
+            rec_regime = str(recorded["regime"])
+            rec_origin = (
+                str(recorded["regime_origin"])
+                if "regime_origin" in rec_columns
+                else (
+                    "cutover" if rec_regime in {"transition", "workspace"} else "legacy"
+                )
+            )
+            rec_first_reg_id = (
+                recorded["first_registration_id"]
+                if "first_registration_id" in rec_columns
+                else None
+            )
+            if marker is not None:
+                obs_origin = observed["regime_origin"]
+                if (
+                    (
+                        rec_origin == "first_registration"
+                        and obs_origin != "first_registration"
+                    )
+                    or (
+                        obs_origin == "first_registration"
+                        and (
+                            rec_origin != "first_registration"
+                            or rec_first_reg_id != observed["first_registration_id"]
+                        )
+                    )
+                    or (rec_regime == "workspace" and observed["regime"] == "legacy")
+                ):
+                    raise recovery_error(
+                        "local checkout regime conflicts with physical authority marker"
+                    )
+            elif rec_origin == "first_registration":
+                raise recovery_error(
+                    "authority marker is missing for a first-registration checkout"
+                )
+            if _REGIME_RANKS[rec_regime] > _REGIME_RANKS[observed["regime"]]:
+                # A durable cutover intent closes legacy admission before
+                # its marker advances. Until the marker catches up, every
+                # gate treats that pending conversion as transition.
+                observed["regime"] = "transition"
         return observed
 
     def regime(self, root: Path) -> dict[str, Any]:
@@ -1703,7 +1913,7 @@ class PhysicalAuthority:
                     (reused_key, reused_root),
                 ).fetchall()
                 recorded = connection.execute(
-                    "SELECT regime FROM checkout_regimes WHERE physical_key=?",
+                    "SELECT * FROM checkout_regimes WHERE physical_key=?",
                     (reused_key,),
                 ).fetchone()
             with self._observation_lock:
@@ -1726,7 +1936,7 @@ class PhysicalAuthority:
                     (physical.key, str(physical.root)),
                 ).fetchall()
                 recorded = connection.execute(
-                    "SELECT regime FROM checkout_regimes WHERE physical_key=?",
+                    "SELECT * FROM checkout_regimes WHERE physical_key=?",
                     (physical.key,),
                 ).fetchone()
             with self._observation_lock:
@@ -1996,49 +2206,77 @@ class PhysicalAuthority:
         regime_update: dict[str, Any] | None = None,
     ) -> None:
         with self._lock:
-            if owner.marker.get("version") == MARKER_VERSION_FIRST_REGISTRATION or (
+            if (
                 regime_update is not None
                 and regime_update.get("regime_origin") == "first_registration"
             ):
                 raise recovery_error(
-                    "first-registration v3 markers are not written by this release"
+                    "first-registration decisions must use the journaled "
+                    "first-registration protocol"
                 )
-            regime = (
-                {
-                    key: owner.marker[key]
-                    for key in (
-                        "regime",
-                        "regime_generation",
-                        "regime_checkpoint",
-                        "regime_intent_id",
+            if owner.marker.get("version") == MARKER_VERSION_FIRST_REGISTRATION:
+                if regime_update is not None:
+                    raise recovery_error(
+                        "first-registration workspace regime cannot be altered"
                     )
+                marker = build_first_registration_marker(
+                    physical_key=owner.physical.key,
+                    binding=owner.physical.binding,
+                    generation=int(owner.marker.get("generation", 0)) + 1,
+                    state=state,
+                    regime_generation=int(owner.marker["regime_generation"]),
+                    first_registration_id=str(owner.marker["first_registration_id"]),
+                    decided_at=int(owner.marker["decided_at"]),
+                    decided_by_profile=str(owner.marker["decided_by_profile"]),
+                    decided_by_database_instance_id=str(
+                        owner.marker["decided_by_database_instance_id"]
+                    ),
+                    owner_profile=self.profile,
+                    database_instance_id=self.installation.validate(),
+                    daemon_boot=self.boot_id,
+                    checkout_id=owner.marker.get("checkout_id"),
+                    journal_id=journal_id,
+                    journal_kind=journal_kind,
+                )
+            else:
+                regime = (
+                    {
+                        key: owner.marker[key]
+                        for key in (
+                            "regime",
+                            "regime_generation",
+                            "regime_checkpoint",
+                            "regime_intent_id",
+                        )
+                    }
+                    if owner.marker.get("version") == MARKER_VERSION_CUTOVER
+                    else {}
+                )
+                if regime_update is not None:
+                    regime.update(regime_update)
+                marker = {
+                    "version": (
+                        MARKER_VERSION_CUTOVER if regime else MARKER_VERSION_LEGACY
+                    ),
+                    "physical_key": owner.physical.key,
+                    "binding": owner.physical.binding,
+                    "generation": int(owner.marker.get("generation", 0)) + 1,
+                    "state": state,
+                    "execution_contract": (
+                        "workspace_v1"
+                        if regime.get("regime") == "workspace"
+                        else "transition_v1"
+                        if regime
+                        else "claim_backed_v1"
+                    ),
+                    **regime,
+                    "owner_profile": self.profile,
+                    "database_instance_id": self.installation.instance_id,
+                    "daemon_boot": self.boot_id,
+                    "checkout_id": owner.marker.get("checkout_id"),
+                    "journal_id": journal_id,
+                    "journal_kind": journal_kind,
                 }
-                if owner.marker.get("version") == MARKER_VERSION_CUTOVER
-                else {}
-            )
-            if regime_update is not None:
-                regime.update(regime_update)
-            marker = {
-                "version": MARKER_VERSION_CUTOVER if regime else MARKER_VERSION_LEGACY,
-                "physical_key": owner.physical.key,
-                "binding": owner.physical.binding,
-                "generation": int(owner.marker.get("generation", 0)) + 1,
-                "state": state,
-                "execution_contract": (
-                    "workspace_v1"
-                    if regime.get("regime") == "workspace"
-                    else "transition_v1"
-                    if regime
-                    else "claim_backed_v1"
-                ),
-                **regime,
-                "owner_profile": self.profile,
-                "database_instance_id": self.installation.instance_id,
-                "daemon_boot": self.boot_id,
-                "checkout_id": owner.marker.get("checkout_id"),
-                "journal_id": journal_id,
-                "journal_kind": journal_kind,
-            }
             parsed = parse_authority_marker(marker)
             now = time.time_ns() // 1_000_000
             with self._observation_lock:
@@ -2069,6 +2307,463 @@ class PhysicalAuthority:
                     (marker["generation"], owner.physical.key),
                 )
                 self._record_provenance_local(connection, provenance)
+
+    @staticmethod
+    def _decision_from_v3_marker(
+        marker: dict[str, Any], canonical_path: str
+    ) -> dict[str, Any]:
+        return build_first_registration_journal(
+            physical_key=str(marker["physical_key"]),
+            binding=dict(marker["binding"]),
+            first_registration_id=str(marker["first_registration_id"]),
+            decided_at=int(marker["decided_at"]),
+            decided_by_profile=str(marker["decided_by_profile"]),
+            decided_by_database_instance_id=str(
+                marker["decided_by_database_instance_id"]
+            ),
+            canonical_path=canonical_path,
+            regime_generation=int(marker["regime_generation"]),
+        )
+
+    def _validate_first_registration_consistency(
+        self,
+        physical: PhysicalCheckout,
+        decision: dict[str, Any],
+        *,
+        marker: dict[str, Any] | None,
+        fr_journal: dict[str, Any] | None,
+    ) -> None:
+        if (
+            fr_journal is not None
+            and marker is not None
+            and (
+                marker.get("version") != MARKER_VERSION_FIRST_REGISTRATION
+                or not _first_registration_decision_matches(fr_journal, marker)
+            )
+        ):
+            raise recovery_error(
+                "first-registration journal conflicts with authority marker"
+            )
+        prov_raw = private_read(self._provenance_path(physical.key))
+        if prov_raw is not None:
+            prov = parse_provenance_record(prov_raw, expected_key=physical.key)
+            if prov.binding != physical.binding:
+                raise LlmCoordError(
+                    ErrorCode.CHECKOUT_IDENTITY_CHANGED,
+                    "checkout provenance identity does not match physical checkout",
+                )
+            if (
+                prov.regime != "workspace"
+                or prov.regime_origin != "first_registration"
+                or prov.first_registration_id != decision["first_registration_id"]
+                or prov.cutover_intent_id is not None
+                or prov.marker_pruned
+            ):
+                raise recovery_error(
+                    "durable provenance conflicts with first-registration decision"
+                )
+        with self.store.connection() as connection:
+            self._assert_no_local_first_registration_conflict(
+                connection, physical, decision
+            )
+
+    @staticmethod
+    def _assert_no_local_first_registration_conflict(
+        connection: sqlite3.Connection,
+        physical: PhysicalCheckout,
+        decision: dict[str, Any],
+    ) -> None:
+        binding_json = encode(physical.binding).decode()
+        local_regime = connection.execute(
+            "SELECT * FROM checkout_regimes WHERE physical_key=?",
+            (physical.key,),
+        ).fetchone()
+        if local_regime is not None:
+            cols = frozenset(local_regime.keys())
+            reg = str(local_regime["regime"])
+            origin = (
+                str(local_regime["regime_origin"])
+                if "regime_origin" in cols
+                else ("cutover" if reg in {"transition", "workspace"} else "legacy")
+            )
+            fr_id = (
+                local_regime["first_registration_id"]
+                if "first_registration_id" in cols
+                else None
+            )
+            if (
+                reg != "workspace"
+                or origin != "first_registration"
+                or local_regime["intent_id"] is not None
+                or fr_id != decision["first_registration_id"]
+            ):
+                raise recovery_error(
+                    "local checkout_regimes row conflicts with first-registration "
+                    "decision"
+                )
+        has_prov = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_schema "
+                "WHERE type='table' AND name='checkout_registration_provenance'"
+            ).fetchone()
+            is not None
+        )
+        if has_prov:
+            local_prov = connection.execute(
+                "SELECT * FROM checkout_registration_provenance WHERE physical_key=?",
+                (physical.key,),
+            ).fetchone()
+            if local_prov is not None:
+                if (
+                    local_prov["binding_json"] is not None
+                    and local_prov["binding_json"] != binding_json
+                ):
+                    raise LlmCoordError(
+                        ErrorCode.CHECKOUT_IDENTITY_CHANGED,
+                        "local provenance identity does not match physical checkout",
+                    )
+                if (
+                    str(local_prov["regime"]) != "workspace"
+                    or str(local_prov["regime_origin"]) != "first_registration"
+                    or local_prov["first_registration_id"]
+                    != decision["first_registration_id"]
+                    or local_prov["cutover_intent_id"] is not None
+                ):
+                    raise recovery_error(
+                        "local registration provenance conflicts with "
+                        "first-registration decision"
+                    )
+        has_cutover = (
+            connection.execute(
+                "SELECT 1 FROM cutover_intents WHERE physical_key=? LIMIT 1",
+                (physical.key,),
+            ).fetchone()
+            is not None
+        )
+        if has_cutover:
+            raise recovery_error(
+                "existing cutover intent conflicts with first-registration decision"
+            )
+        has_legacy_binding = (
+            connection.execute(
+                "SELECT 1 FROM legacy_claim_bindings WHERE physical_key=? LIMIT 1",
+                (physical.key,),
+            ).fetchone()
+            is not None
+        )
+        if has_legacy_binding:
+            raise recovery_error(
+                "legacy claim bindings conflict with first-registration decision"
+            )
+
+    @staticmethod
+    def _reconstruct_regime_mappings(
+        connection: sqlite3.Connection, physical: PhysicalCheckout
+    ) -> None:
+        """Populate idempotent local checkout_regime_mappings for this physical key."""
+        root_str = str(physical.root)
+        repositories = {
+            str(row["repository_id"]): dict(row)
+            for row in connection.execute(
+                "SELECT repository_id,repo_key,main_worktree_path,target_ref,"
+                "integration_adapter FROM repositories"
+            )
+        }
+        checkouts = [
+            dict(row)
+            for row in connection.execute(
+                "SELECT checkout_id,repository_id,repo_key,canonical_path "
+                "FROM checkouts WHERE canonical_path=?",
+                (root_str,),
+            )
+        ]
+        prov_rows = [
+            dict(row)
+            for row in connection.execute(
+                "SELECT repository_id,repo_key,canonical_path,git_common_dir,"
+                "target_ref,integration_adapter,provenance "
+                "FROM repository_registration_provenance ORDER BY registration_id"
+            )
+        ]
+        mapped_repo_ids: set[str] = set()
+
+        def insert_mapping(
+            repo: dict[str, Any], checkout_id: str | None, canonical_path: str
+        ) -> None:
+            records = [
+                p
+                for p in prov_rows
+                if p["repository_id"] == repo["repository_id"]
+                and str(Path(p["canonical_path"]).resolve()) == root_str
+            ]
+            mapping_payload = {
+                "physical_key": physical.key,
+                "repo_key": repo["repo_key"],
+                "repository_id": repo["repository_id"],
+                "checkout_id": checkout_id,
+                "target_ref": repo["target_ref"],
+                "integration_adapter": repo["integration_adapter"],
+                "canonical_path": canonical_path,
+            }
+            mapping_id = hashlib.sha256(encode(mapping_payload)).hexdigest()
+            connection.execute(
+                "INSERT OR IGNORE INTO checkout_regime_mappings("
+                "mapping_id,physical_key,repo_key,repository_id,checkout_id,"
+                "target_ref,integration_adapter,canonical_path,provenance_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (
+                    mapping_id,
+                    physical.key,
+                    repo["repo_key"],
+                    repo["repository_id"],
+                    checkout_id,
+                    repo["target_ref"],
+                    repo["integration_adapter"],
+                    canonical_path,
+                    json.dumps(records, sort_keys=True, separators=(",", ":")),
+                ),
+            )
+
+        for checkout in checkouts:
+            repo = repositories.get(str(checkout["repository_id"]))
+            if repo is None:
+                continue
+            mapped_repo_ids.add(str(checkout["repository_id"]))
+            insert_mapping(repo, str(checkout["checkout_id"]), root_str)
+        for repo_id, repo in sorted(repositories.items()):
+            if repo_id in mapped_repo_ids:
+                continue
+            try:
+                resolved = str(Path(str(repo["main_worktree_path"])).resolve())
+            except OSError:
+                continue
+            if resolved == root_str:
+                insert_mapping(repo, None, root_str)
+
+    def _sync_first_registration_local(
+        self,
+        physical: PhysicalCheckout,
+        decision: dict[str, Any],
+        *,
+        checkout_id: str | None,
+        marker_generation: int,
+        provenance: CheckoutProvenance,
+        record_journal: bool,
+    ) -> None:
+        now = self.store._now(None)
+        decision_checkpoint = _first_registration_checkpoint(decision)
+        binding_json = encode(physical.binding).decode()
+        with self.store.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._assert_no_local_first_registration_conflict(
+                    connection, physical, decision
+                )
+                connection.execute(
+                    "INSERT INTO authority_checkouts("
+                    "physical_key,checkout_id,binding_json,marker_generation) "
+                    "VALUES (?,?,?,?) ON CONFLICT(physical_key) DO UPDATE SET "
+                    "checkout_id=COALESCE(authority_checkouts.checkout_id,"
+                    "excluded.checkout_id),"
+                    "marker_generation=MAX(authority_checkouts.marker_generation,"
+                    "excluded.marker_generation)",
+                    (physical.key, checkout_id, binding_json, marker_generation),
+                )
+                if record_journal:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO authority_journals("
+                        "journal_id,physical_key,kind,reference_id,state,created_at) "
+                        "VALUES (?,?,'first_registration',?,'confirmed',?)",
+                        (
+                            decision["first_registration_id"],
+                            physical.key,
+                            decision["first_registration_id"],
+                            decision["decided_at"],
+                        ),
+                    )
+                    connection.execute(
+                        "UPDATE authority_journals SET state='confirmed' "
+                        "WHERE journal_id=? AND physical_key=? "
+                        "AND kind='first_registration'",
+                        (decision["first_registration_id"], physical.key),
+                    )
+                existing_regime = connection.execute(
+                    "SELECT 1 FROM checkout_regimes WHERE physical_key=?",
+                    (physical.key,),
+                ).fetchone()
+                if existing_regime is None:
+                    connection.execute(
+                        "INSERT INTO checkout_regimes("
+                        "physical_key,canonical_path,regime,generation,intent_id,"
+                        "checkpoint,updated_at,regime_origin,first_registration_id) "
+                        "VALUES (?,?,'workspace',?,NULL,?,?,'first_registration',?)",
+                        (
+                            physical.key,
+                            str(physical.root),
+                            int(decision["regime_generation"]),
+                            decision_checkpoint,
+                            now,
+                            decision["first_registration_id"],
+                        ),
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE checkout_regimes SET canonical_path=?,updated_at=? "
+                        "WHERE physical_key=?",
+                        (str(physical.root), now, physical.key),
+                    )
+                self._reconstruct_regime_mappings(connection, physical)
+                self._record_provenance_local(connection, provenance)
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+    def needs_first_registration(self, root: Path) -> bool:
+        """Return True when root has no finalized marker and may run G7 first reg."""
+        if not self.claim_free_first_registration:
+            return False
+        physical = PhysicalCheckout.inspect(root)
+        try:
+            directory = self._directory(physical.key)
+            marker = private_read(directory / "marker.json")
+            if marker is None:
+                return True
+            return (
+                marker.get("version") == MARKER_VERSION_FIRST_REGISTRATION
+                and marker.get("state") != "clean"
+                and marker.get("journal_kind") == "first_registration"
+            )
+        finally:
+            physical.close()
+
+    def sync_local_checkout_binding(
+        self, root: Path, checkout_id: str | None = None
+    ) -> None:
+        """Ensure local checkout_id and regime mappings match an active v3 checkout."""
+        with self._lock:
+            physical = PhysicalCheckout.inspect(root)
+            try:
+                owned = self._owned.get(physical.key)
+                marker = (
+                    owned.marker
+                    if owned is not None
+                    else private_read(self._directory(physical.key) / "marker.json")
+                )
+                with self.store.connection() as connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        if checkout_id is not None:
+                            connection.execute(
+                                "UPDATE authority_checkouts SET "
+                                "checkout_id=COALESCE(checkout_id,?) "
+                                "WHERE physical_key=?",
+                                (checkout_id, physical.key),
+                            )
+                        has_regime = (
+                            connection.execute(
+                                "SELECT 1 FROM checkout_regimes WHERE physical_key=?",
+                                (physical.key,),
+                            ).fetchone()
+                            is not None
+                        )
+                        if has_regime or (
+                            marker is not None
+                            and marker.get("version")
+                            == MARKER_VERSION_FIRST_REGISTRATION
+                        ):
+                            if not has_regime and marker is not None:
+                                decision = self._decision_from_v3_marker(
+                                    marker, str(physical.root)
+                                )
+                                self._assert_no_local_first_registration_conflict(
+                                    connection, physical, decision
+                                )
+                                connection.execute(
+                                    "INSERT INTO checkout_regimes("
+                                    "physical_key,canonical_path,regime,generation,"
+                                    "intent_id,checkpoint,updated_at,regime_origin,"
+                                    "first_registration_id) VALUES (?,?,'workspace',?,"
+                                    "NULL,?,?,'first_registration',?)",
+                                    (
+                                        physical.key,
+                                        str(physical.root),
+                                        int(decision["regime_generation"]),
+                                        _first_registration_checkpoint(decision),
+                                        self.store._now(None),
+                                        decision["first_registration_id"],
+                                    ),
+                                )
+                            self._reconstruct_regime_mappings(connection, physical)
+                        connection.commit()
+                    except BaseException:
+                        connection.rollback()
+                        raise
+            finally:
+                physical.close()
+
+    def _assert_no_legacy_vs_first_reg_conflict(
+        self, physical: PhysicalCheckout, marker: dict[str, Any]
+    ) -> None:
+        """Block writes if a v1/v2 marker contradicts local/disk first_registration."""
+        prov_raw = private_read(self._provenance_path(physical.key))
+        if prov_raw is not None:
+            prov = parse_provenance_record(prov_raw, expected_key=physical.key)
+            if prov.binding != physical.binding:
+                raise LlmCoordError(
+                    ErrorCode.CHECKOUT_IDENTITY_CHANGED,
+                    "checkout provenance identity does not match physical checkout",
+                )
+            if prov.regime_origin == "first_registration":
+                raise recovery_error(
+                    "durable first-registration provenance conflicts with authority "
+                    "marker"
+                )
+        with self.store.connection() as connection:
+            local_regime = connection.execute(
+                "SELECT * FROM checkout_regimes WHERE physical_key=?",
+                (physical.key,),
+            ).fetchone()
+            if local_regime is not None:
+                cols = frozenset(local_regime.keys())
+                origin = (
+                    str(local_regime["regime_origin"])
+                    if "regime_origin" in cols
+                    else None
+                )
+                if origin == "first_registration":
+                    raise recovery_error(
+                        "local first-registration regime conflicts with authority "
+                        "marker"
+                    )
+                if (
+                    marker.get("version") == MARKER_VERSION_LEGACY
+                    and str(local_regime["regime"]) == "workspace"
+                ):
+                    raise recovery_error(
+                        "local workspace regime conflicts with legacy marker"
+                    )
+            has_prov = (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_schema "
+                    "WHERE type='table' AND name='checkout_registration_provenance'"
+                ).fetchone()
+                is not None
+            )
+            if has_prov:
+                local_prov = connection.execute(
+                    "SELECT regime_origin FROM checkout_registration_provenance "
+                    "WHERE physical_key=?",
+                    (physical.key,),
+                ).fetchone()
+                if (
+                    local_prov is not None
+                    and str(local_prov["regime_origin"]) == "first_registration"
+                ):
+                    raise recovery_error(
+                        "local first-registration provenance conflicts with "
+                        "authority marker"
+                    )
 
     def acquire(
         self, root: Path, *, recovery: bool = False, activity: bool = True
@@ -2131,24 +2826,350 @@ class PhysicalAuthority:
                             prior.physical.config_stat = config_stat
                     return pin
                 directory = self._directory(physical.key)
+                descriptor: int | None = None
+                existed_before = False
+                marker: dict[str, Any] | None = None
+                fr_journal: dict[str, Any] | None = None
+                checkout_id: str | None = None
+                bindings: list[sqlite3.Row] = []
+                # Phase 1: Hold maintenance lock -> physical ownership lock
+                # (ADR 0010 order). When first registration is needed or
+                # replayed before a marker exists, classify and journal under
+                # both locks before releasing maintenance.lock.
+                first_reg_replay_decision: dict[str, Any] | None = None
+                first_reg_provenance: CheckoutProvenance | None = None
+                first_reg_dirty_marker: dict[str, Any] | None = None
                 try:
-                    # Serialize opening the inode with retirement. Once flock is
-                    # held, pruning cannot retire this record even after this
-                    # short directory-maintenance barrier has been released.
                     with self._maintenance():
+                        existed_before = directory.exists()
                         private_directory(directory)
                         descriptor = self._record_lock(directory / "ownership.lock")
                         try:
                             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         except BaseException:
                             os.close(descriptor)
+                            descriptor = None
+                            raise
+                        try:
+                            marker = private_read(directory / "marker.json")
+                            fr_raw = private_read(
+                                self._first_registration_path(physical.key)
+                            )
+                            with self.store.connection() as connection:
+                                checkout = connection.execute(
+                                    "SELECT checkout_id FROM checkouts "
+                                    "WHERE canonical_path=?",
+                                    (str(physical.root),),
+                                ).fetchone()
+                                checkout_id = str(checkout[0]) if checkout else None
+                                bindings = connection.execute(
+                                    "SELECT a.* FROM authority_checkouts a "
+                                    "LEFT JOIN checkouts c "
+                                    "ON c.checkout_id=a.checkout_id "
+                                    "WHERE a.physical_key=? OR c.canonical_path=?",
+                                    (physical.key, str(physical.root)),
+                                ).fetchall()
+                            if any(
+                                row["physical_key"] != physical.key
+                                or row["binding_json"]
+                                != encode(physical.binding).decode()
+                                for row in bindings
+                            ):
+                                raise LlmCoordError(
+                                    ErrorCode.CHECKOUT_IDENTITY_CHANGED,
+                                    "registered physical checkout identity changed",
+                                )
+                            if fr_raw is not None:
+                                fr_journal = parse_first_registration_journal(
+                                    fr_raw,
+                                    expected_key=physical.key,
+                                    expected_binding=physical.binding,
+                                )
+                            if marker is not None and (
+                                not _supported_marker(marker)
+                                or marker.get("physical_key") != physical.key
+                                or marker.get("binding") != physical.binding
+                                or marker.get("state")
+                                not in {"clean", "dirty", "attention"}
+                                or type(marker.get("generation")) is not int
+                            ):
+                                raise recovery_error(
+                                    "authority marker is unknown or has changed "
+                                    "identity"
+                                )
+                            if (
+                                marker is not None
+                                and bindings
+                                and int(marker["generation"])
+                                < int(bindings[0]["marker_generation"])
+                            ):
+                                raise recovery_error(
+                                    "authority marker generation moved backwards"
+                                )
+                            # Branch 1: Interrupted first-registration journal
+                            # (no marker yet) or dirty first-registration marker.
+                            if fr_journal is not None and marker is None:
+                                self._validate_first_registration_consistency(
+                                    physical,
+                                    fr_journal,
+                                    marker=None,
+                                    fr_journal=fr_journal,
+                                )
+                                if (
+                                    fr_journal["decided_by_profile"] != self.profile
+                                    or fr_journal["decided_by_database_instance_id"]
+                                    != instance
+                                ):
+                                    raise recovery_error(
+                                        "recover the unfinished first-registration "
+                                        "decision through its owning profile",
+                                        owner_profile=fr_journal["decided_by_profile"],
+                                        journal_locator=fr_journal[
+                                            "first_registration_id"
+                                        ],
+                                    )
+                                now = time.time_ns() // 1_000_000
+                                first_reg_provenance = self._record_provenance_on_disk(
+                                    physical_key=physical.key,
+                                    binding=physical.binding,
+                                    regime="workspace",
+                                    regime_origin="first_registration",
+                                    regime_generation=int(
+                                        fr_journal["regime_generation"]
+                                    ),
+                                    marker_version=MARKER_VERSION_FIRST_REGISTRATION,
+                                    first_registration_id=str(
+                                        fr_journal["first_registration_id"]
+                                    ),
+                                    cutover_intent_id=None,
+                                    marker_generation=1,
+                                    profile=self.profile,
+                                    database_instance_id=instance,
+                                    checkout_path=str(physical.root),
+                                    now=now,
+                                    marker_pruned=False,
+                                )
+                                self._first_registration_fault(
+                                    "first_reg_provenance_saved"
+                                )
+                                first_reg_dirty_marker = (
+                                    build_first_registration_marker(
+                                        physical_key=physical.key,
+                                        binding=physical.binding,
+                                        generation=1,
+                                        state="dirty",
+                                        regime_generation=int(
+                                            fr_journal["regime_generation"]
+                                        ),
+                                        first_registration_id=str(
+                                            fr_journal["first_registration_id"]
+                                        ),
+                                        decided_at=int(fr_journal["decided_at"]),
+                                        decided_by_profile=str(
+                                            fr_journal["decided_by_profile"]
+                                        ),
+                                        decided_by_database_instance_id=str(
+                                            fr_journal[
+                                                "decided_by_database_instance_id"
+                                            ]
+                                        ),
+                                        owner_profile=self.profile,
+                                        database_instance_id=instance,
+                                        daemon_boot=self.boot_id,
+                                        checkout_id=checkout_id,
+                                        journal_id=str(
+                                            fr_journal["first_registration_id"]
+                                        ),
+                                        journal_kind="first_registration",
+                                    )
+                                )
+                                private_write(
+                                    directory / "marker.json", first_reg_dirty_marker
+                                )
+                                private_write(
+                                    directory / "owner.json",
+                                    self._metadata(instance, physical),
+                                )
+                                self._first_registration_fault(
+                                    "first_reg_dirty_marker_saved"
+                                )
+                                first_reg_replay_decision = fr_journal
+                            # Branch 2: Switch ON, no marker and no journal yet ->
+                            # classify through G6 under maintenance + ownership locks.
+                            elif (
+                                marker is None
+                                and fr_journal is None
+                                and self.claim_free_first_registration
+                            ):
+                                if bindings:
+                                    raise recovery_error(
+                                        "authority marker is missing for a "
+                                        "previously bound checkout"
+                                    )
+                                with self.store.connection() as connection:
+                                    local_reg = connection.execute(
+                                        "SELECT regime FROM checkout_regimes "
+                                        "WHERE physical_key=?",
+                                        (physical.key,),
+                                    ).fetchone()
+                                if local_reg is not None and local_reg["regime"] != (
+                                    "legacy"
+                                ):
+                                    raise recovery_error(
+                                        "authority marker is missing for a "
+                                        "workspace-managed checkout"
+                                    )
+                                classification = self._classify_checkout(
+                                    physical.root,
+                                    ignore_newly_created_dir_key=(
+                                        physical.key if not existed_before else None
+                                    ),
+                                )
+                                if (
+                                    classification.classification == "new"
+                                    and classification.is_new
+                                ):
+                                    now = time.time_ns() // 1_000_000
+                                    first_reg_id = "first_reg_" + secrets.token_hex(16)
+                                    decision = build_first_registration_journal(
+                                        physical_key=physical.key,
+                                        binding=physical.binding,
+                                        first_registration_id=first_reg_id,
+                                        decided_at=now,
+                                        decided_by_profile=self.profile,
+                                        decided_by_database_instance_id=instance,
+                                        canonical_path=str(physical.root),
+                                        regime_generation=1,
+                                    )
+                                    private_write(
+                                        self._first_registration_path(physical.key),
+                                        decision,
+                                    )
+                                    self._first_registration_fault(
+                                        "first_reg_journal_saved"
+                                    )
+                                    first_reg_provenance = (
+                                        self._record_provenance_on_disk(
+                                            physical_key=physical.key,
+                                            binding=physical.binding,
+                                            regime="workspace",
+                                            regime_origin="first_registration",
+                                            regime_generation=1,
+                                            marker_version=(
+                                                MARKER_VERSION_FIRST_REGISTRATION
+                                            ),
+                                            first_registration_id=first_reg_id,
+                                            cutover_intent_id=None,
+                                            marker_generation=1,
+                                            profile=self.profile,
+                                            database_instance_id=instance,
+                                            checkout_path=str(physical.root),
+                                            now=now,
+                                            marker_pruned=False,
+                                        )
+                                    )
+                                    self._first_registration_fault(
+                                        "first_reg_provenance_saved"
+                                    )
+                                    first_reg_dirty_marker = (
+                                        build_first_registration_marker(
+                                            physical_key=physical.key,
+                                            binding=physical.binding,
+                                            generation=1,
+                                            state="dirty",
+                                            regime_generation=1,
+                                            first_registration_id=first_reg_id,
+                                            decided_at=now,
+                                            decided_by_profile=self.profile,
+                                            decided_by_database_instance_id=instance,
+                                            owner_profile=self.profile,
+                                            database_instance_id=instance,
+                                            daemon_boot=self.boot_id,
+                                            checkout_id=checkout_id,
+                                            journal_id=first_reg_id,
+                                            journal_kind="first_registration",
+                                        )
+                                    )
+                                    private_write(
+                                        directory / "marker.json",
+                                        first_reg_dirty_marker,
+                                    )
+                                    private_write(
+                                        directory / "owner.json",
+                                        self._metadata(instance, physical),
+                                    )
+                                    self._first_registration_fault(
+                                        "first_reg_dirty_marker_saved"
+                                    )
+                                    first_reg_replay_decision = decision
+                                elif classification.requires_recovery:
+                                    # Clean up our own brand-new lock-only dir
+                                    # before releasing maintenance.lock.
+                                    if not existed_before:
+                                        fcntl.flock(descriptor, fcntl.LOCK_UN)
+                                        os.close(descriptor)
+                                        descriptor = None
+                                        (directory / "ownership.lock").unlink(
+                                            missing_ok=True
+                                        )
+                                        directory.rmdir()
+                                    if "identity_changed" in classification.reasons:
+                                        raise LlmCoordError(
+                                            ErrorCode.CHECKOUT_IDENTITY_CHANGED,
+                                            "registered physical checkout identity "
+                                            "changed",
+                                        )
+                                    raise recovery_error(
+                                        "checkout classification requires recovery "
+                                        "before writes: "
+                                        + ", ".join(classification.reasons)
+                                    )
+                            if first_reg_replay_decision is not None:
+                                assert first_reg_dirty_marker is not None
+                                assert first_reg_provenance is not None
+                                owner = _Owned(
+                                    physical,
+                                    descriptor,
+                                    first_reg_dirty_marker,
+                                    history_gap=False,
+                                )
+                                self._sync_first_registration_local(
+                                    physical,
+                                    first_reg_replay_decision,
+                                    checkout_id=checkout_id,
+                                    marker_generation=int(
+                                        first_reg_dirty_marker["generation"]
+                                    ),
+                                    provenance=first_reg_provenance,
+                                    record_journal=True,
+                                )
+                                self._first_registration_fault("first_reg_db_committed")
+                                self._write_marker(owner, "clean")
+                                private_write(
+                                    directory / "owner.json",
+                                    self._metadata(instance, physical),
+                                )
+                                self._first_registration_fault(
+                                    "first_reg_clean_marker_saved"
+                                )
+                                with self._observation_lock:
+                                    self._owned[physical.key] = owner
+                                owner.pins = 1
+                                return OwnershipPin(self, owner, activity=activity)
+                        except BaseException:
+                            if descriptor is not None:
+                                fcntl.flock(descriptor, fcntl.LOCK_UN)
+                                os.close(descriptor)
+                                descriptor = None
                             raise
                 except BlockingIOError as exc:
                     owner_record = private_read(directory / "owner.json") or {}
-                    marker = private_read(directory / "marker.json")
+                    blocked_marker = private_read(directory / "marker.json")
                     code = (
                         ErrorCode.CHECKOUT_FOREIGN_RECOVERY_REQUIRED
-                        if marker and marker.get("state") != "clean"
+                        if blocked_marker
+                        and blocked_marker.get("state") != "clean"
+                        and blocked_marker.get("journal_kind") != "first_registration"
                         else ErrorCode.CHECKOUT_OWNED_BY_OTHER_PROFILE
                     )
                     raise LlmCoordError(
@@ -2161,58 +3182,192 @@ class PhysicalAuthority:
                             "boot_id": owner_record.get("boot_id"),
                             "pid": owner_record.get("pid"),
                             "process_start": owner_record.get("process_start"),
-                            "journal_locator": marker.get("journal_id")
-                            if marker
+                            "journal_locator": blocked_marker.get("journal_id")
+                            if blocked_marker
                             else None,
                         },
                     ) from exc
+
+                assert descriptor is not None
                 try:
-                    marker = private_read(directory / "marker.json")
-                    with self.store.connection() as connection:
-                        checkout = connection.execute(
-                            "SELECT checkout_id FROM checkouts WHERE canonical_path=?",
-                            (str(physical.root),),
-                        ).fetchone()
-                        checkout_id = str(checkout[0]) if checkout else None
-                        bindings = connection.execute(
-                            "SELECT a.* FROM authority_checkouts a "
-                            "LEFT JOIN checkouts c ON c.checkout_id=a.checkout_id "
-                            "WHERE a.physical_key=? OR c.canonical_path=?",
-                            (physical.key, str(physical.root)),
-                        ).fetchall()
-                    if any(
-                        row["physical_key"] != physical.key
-                        or row["binding_json"] != encode(physical.binding).decode()
-                        for row in bindings
+                    # Phase 2b: Existing v3 first-registration marker on disk
+                    # (applies regardless of switch state: valid marker takes
+                    # precedence over profile defaults per ADR 0011).
+                    if (
+                        marker is not None
+                        and marker.get("version") == MARKER_VERSION_FIRST_REGISTRATION
                     ):
-                        raise LlmCoordError(
-                            ErrorCode.CHECKOUT_IDENTITY_CHANGED,
-                            "registered physical checkout identity changed",
+                        decision = self._decision_from_v3_marker(
+                            marker, str(physical.root)
+                        )
+                        self._validate_first_registration_consistency(
+                            physical,
+                            decision,
+                            marker=marker,
+                            fr_journal=fr_journal,
+                        )
+                        if marker["state"] != "clean":
+                            if (
+                                marker.get("owner_profile") != self.profile
+                                or marker.get("database_instance_id") != instance
+                            ):
+                                raise recovery_error(
+                                    "recover the unfinished journal through its "
+                                    "owning profile",
+                                    owner_profile=marker.get("owner_profile"),
+                                    journal_locator=marker.get("journal_id"),
+                                )
+                            if (
+                                marker.get("journal_kind") == "first_registration"
+                                and marker.get("journal_id")
+                                == decision["first_registration_id"]
+                            ):
+                                # Crash after dirty v3 marker (before or after
+                                # local DB commit): replay idempotently.
+                                now = time.time_ns() // 1_000_000
+                                provenance = self._record_provenance_on_disk(
+                                    physical_key=physical.key,
+                                    binding=physical.binding,
+                                    regime="workspace",
+                                    regime_origin="first_registration",
+                                    regime_generation=int(
+                                        decision["regime_generation"]
+                                    ),
+                                    marker_version=MARKER_VERSION_FIRST_REGISTRATION,
+                                    first_registration_id=str(
+                                        decision["first_registration_id"]
+                                    ),
+                                    cutover_intent_id=None,
+                                    marker_generation=int(marker["generation"]),
+                                    profile=self.profile,
+                                    database_instance_id=instance,
+                                    checkout_path=str(physical.root),
+                                    now=now,
+                                    marker_pruned=False,
+                                )
+                                owner = _Owned(
+                                    physical,
+                                    descriptor,
+                                    marker,
+                                    history_gap=False,
+                                )
+                                self._sync_first_registration_local(
+                                    physical,
+                                    decision,
+                                    checkout_id=checkout_id,
+                                    marker_generation=int(marker["generation"]),
+                                    provenance=provenance,
+                                    record_journal=True,
+                                )
+                                self._first_registration_fault("first_reg_db_committed")
+                                self._write_marker(owner, "clean")
+                                private_write(
+                                    directory / "owner.json",
+                                    self._metadata(instance, physical),
+                                )
+                                self._first_registration_fault(
+                                    "first_reg_clean_marker_saved"
+                                )
+                                with self._observation_lock:
+                                    self._owned[physical.key] = owner
+                                owner.pins = 1
+                                return OwnershipPin(self, owner, activity=activity)
+                            # Ordinary dirty mutation journal on a v3 workspace.
+                            with self.store.connection() as connection:
+                                journal = connection.execute(
+                                    "SELECT * FROM authority_journals WHERE "
+                                    "journal_id=? AND physical_key=?",
+                                    (marker.get("journal_id"), physical.key),
+                                ).fetchone()
+                            if journal is None or journal["kind"] != marker.get(
+                                "journal_kind"
+                            ):
+                                raise recovery_error(
+                                    "the exact owning journal cannot be verified",
+                                    owner_profile=self.profile,
+                                    journal_locator=marker.get("journal_id"),
+                                )
+                            if not recovery:
+                                raise recovery_error(
+                                    "the owning profile must recover its unfinished "
+                                    "journal",
+                                    owner_profile=self.profile,
+                                    journal_locator=marker.get("journal_id"),
+                                )
+                            owner = _Owned(
+                                physical,
+                                descriptor,
+                                marker,
+                                history_gap=True,
+                            )
+                            private_write(
+                                directory / "owner.json",
+                                self._metadata(instance, physical),
+                            )
+                            with self._observation_lock:
+                                self._owned[physical.key] = owner
+                            owner.pins = 1
+                            return OwnershipPin(self, owner, activity=activity)
+                        # Clean v3 marker: normal clean handoff + reconstruct
+                        # local checkout_regimes and repository mappings.
+                        self._handoff(physical, checkout_id, marker)
+                        now = time.time_ns() // 1_000_000
+                        provenance = self._record_provenance_on_disk(
+                            physical_key=physical.key,
+                            binding=physical.binding,
+                            regime="workspace",
+                            regime_origin="first_registration",
+                            regime_generation=int(decision["regime_generation"]),
+                            marker_version=MARKER_VERSION_FIRST_REGISTRATION,
+                            first_registration_id=str(
+                                decision["first_registration_id"]
+                            ),
+                            cutover_intent_id=None,
+                            marker_generation=int(marker["generation"]),
+                            profile=self.profile,
+                            database_instance_id=instance,
+                            checkout_path=str(physical.root),
+                            now=now,
+                            marker_pruned=False,
+                        )
+                        self._sync_first_registration_local(
+                            physical,
+                            decision,
+                            checkout_id=checkout_id,
+                            marker_generation=int(marker["generation"]),
+                            provenance=provenance,
+                            record_journal=False,
+                        )
+                        adopted = dict(marker)
+                        adopted["checkout_id"] = checkout_id
+                        owner = _Owned(
+                            physical,
+                            descriptor,
+                            adopted,
+                            history_gap=True,
+                        )
+                        self._write_marker(owner, "clean")
+                        private_write(
+                            directory / "owner.json",
+                            self._metadata(instance, physical),
+                        )
+                        with self._observation_lock:
+                            self._owned[physical.key] = owner
+                        owner.pins = 1
+                        return OwnershipPin(self, owner, activity=activity)
+
+                    # Phase 2c: Standard legacy (v1) or cutover (v2) path.
+                    if fr_journal is not None:
+                        raise recovery_error(
+                            "first-registration journal conflicts with authority marker"
                         )
                     if marker is None and bindings:
                         raise recovery_error(
                             "authority marker is missing for a previously bound "
                             "checkout"
                         )
-                    if marker is not None and (
-                        not _supported_marker(marker)
-                        or marker.get("physical_key") != physical.key
-                        or marker.get("binding") != physical.binding
-                        or marker.get("state") not in {"clean", "dirty", "attention"}
-                        or type(marker.get("generation")) is not int
-                    ):
-                        raise recovery_error(
-                            "authority marker is unknown or has changed identity"
-                        )
-                    if (
-                        marker is not None
-                        and bindings
-                        and int(marker["generation"])
-                        < int(bindings[0]["marker_generation"])
-                    ):
-                        raise recovery_error(
-                            "authority marker generation moved backwards"
-                        )
+                    if marker is not None:
+                        self._assert_no_legacy_vs_first_reg_conflict(physical, marker)
                     if marker is not None and marker["state"] != "clean":
                         if (
                             marker.get("owner_profile") != self.profile
@@ -2245,14 +3400,6 @@ class PhysicalAuthority:
                                 owner_profile=self.profile,
                                 journal_locator=marker.get("journal_id"),
                             )
-                    if (
-                        marker is not None
-                        and marker.get("version") == MARKER_VERSION_FIRST_REGISTRATION
-                    ):
-                        raise recovery_error(
-                            "first-registration v3 markers are not writable by "
-                            "this release"
-                        )
                     owner = _Owned(
                         physical,
                         descriptor,
@@ -2283,11 +3430,11 @@ class PhysicalAuthority:
                         self._owned[physical.key] = owner
                     owner.pins = 1
                     return OwnershipPin(self, owner, activity=activity)
-                except Exception:
+                except BaseException:
                     fcntl.flock(descriptor, fcntl.LOCK_UN)
                     os.close(descriptor)
                     raise
-            except Exception:
+            except BaseException:
                 if physical.key not in self._owned:
                     physical.close()
                 raise
@@ -2686,6 +3833,14 @@ class PhysicalAuthority:
             instance = self.installation.validate()
             directory = self._directory(physical.key)
             marker = private_read(directory / "marker.json")
+            fr_raw = private_read(self._first_registration_path(physical.key))
+            fr_journal = (
+                parse_first_registration_journal(
+                    fr_raw, expected_key=physical.key, expected_binding=physical.binding
+                )
+                if fr_raw is not None
+                else None
+            )
             with self.store.connection() as connection:
                 binding = connection.execute(
                     "SELECT * FROM authority_checkouts WHERE physical_key=?",
@@ -2696,18 +3851,81 @@ class PhysicalAuthority:
                     " ON c.checkout_id=a.checkout_id WHERE c.canonical_path=?",
                     (str(physical.root),),
                 ).fetchall()
+                recorded_regime = connection.execute(
+                    "SELECT * FROM checkout_regimes WHERE physical_key=?",
+                    (physical.key,),
+                ).fetchone()
             if any(row[0] != physical.key for row in historical):
                 raise LlmCoordError(
                     ErrorCode.CHECKOUT_IDENTITY_CHANGED,
                     "registered physical checkout identity changed",
                 )
-            if (marker is None and binding is not None) or (
+            if (marker is None and binding is not None and fr_journal is None) or (
                 marker is not None and not _supported_marker(marker)
             ):
                 raise recovery_error("authority marker is missing or unsupported")
+            if (
+                fr_journal is not None
+                and marker is not None
+                and (
+                    marker.get("version") != MARKER_VERSION_FIRST_REGISTRATION
+                    or not _first_registration_decision_matches(fr_journal, marker)
+                )
+            ):
+                raise recovery_error(
+                    "first-registration journal conflicts with authority marker"
+                )
+            if recorded_regime is not None and marker is not None:
+                rec_cols = frozenset(recorded_regime.keys())
+                rec_origin = (
+                    str(recorded_regime["regime_origin"])
+                    if "regime_origin" in rec_cols
+                    else None
+                )
+                rec_fr_id = (
+                    recorded_regime["first_registration_id"]
+                    if "first_registration_id" in rec_cols
+                    else None
+                )
+                obs_origin = marker_origin(marker)
+                if (
+                    rec_origin == "first_registration"
+                    and obs_origin != "first_registration"
+                ) or (
+                    obs_origin == "first_registration"
+                    and (
+                        rec_origin != "first_registration"
+                        or rec_fr_id != marker.get("first_registration_id")
+                    )
+                ):
+                    raise recovery_error(
+                        "local checkout regime conflicts with authority marker"
+                    )
             owner = (
                 private_read(directory / "owner.json") if directory.exists() else None
             )
+            if fr_journal is not None and marker is None:
+                same_owner = (
+                    fr_journal["decided_by_profile"] == self.profile
+                    and fr_journal["decided_by_database_instance_id"] == instance
+                )
+                return {
+                    "state": "recovery_required" if same_owner else "foreign_recovery",
+                    "physical_key": physical.key,
+                    "regime": "workspace",
+                    "generation": int(fr_journal["regime_generation"]),
+                    "intent_id": None,
+                    "checkpoint": None,
+                    "regime_origin": "first_registration",
+                    "first_registration_id": fr_journal["first_registration_id"],
+                    "execution_contract": "workspace_v1",
+                    "owner_profile": fr_journal["decided_by_profile"],
+                    "pid": (owner or {}).get("pid"),
+                    "process_start": (owner or {}).get("process_start"),
+                    "journal_locator": fr_journal["first_registration_id"],
+                    "cooperative_read_barrier": False,
+                    "history_gap": False,
+                }
             if marker is not None and marker.get("state") != "clean":
                 state = (
                     "foreign_recovery"
@@ -3314,6 +4532,14 @@ class PhysicalAuthority:
         read-only authorizer-guarded scans of discovered peer profiles. Never
         reads private conversations and never creates or modifies files.
         """
+        return self._legacy_inventory(profile_roots=profile_roots)
+
+    def _legacy_inventory(
+        self,
+        *,
+        profile_roots: Sequence[Path] | None = None,
+        ignore_newly_created_dir_key: str | None = None,
+    ) -> dict[str, Any]:
         known_checkouts: dict[str, dict[str, Any]] = {}
         unresolved: list[dict[str, Any]] = []
         profiles_summary: list[dict[str, Any]] = []
@@ -3443,6 +4669,11 @@ class PhysicalAuthority:
                     )
                     checkout_entries = []
                 for entry in checkout_entries:
+                    if (
+                        ignore_newly_created_dir_key is not None
+                        and entry.name == ignore_newly_created_dir_key
+                    ):
+                        continue
                     if not _is_hex64(entry.name):
                         issues.append(
                             {
@@ -3796,6 +5027,15 @@ class PhysicalAuthority:
         closed: whenever prior use cannot be ruled out, the result is never
         ``new``.
         """
+        return self._classify_checkout(root, profile_roots=profile_roots)
+
+    def _classify_checkout(
+        self,
+        root: Path | str,
+        *,
+        profile_roots: Sequence[Path] | None = None,
+        ignore_newly_created_dir_key: str | None = None,
+    ) -> CheckoutClassification:
         physical: PhysicalCheckout | None = None
         try:
             physical = PhysicalCheckout.inspect(Path(root))
@@ -3949,21 +5189,42 @@ class PhysicalAuthority:
             checkout_dir = self._directory(physical.key)
             checkout_dir_exists = False
             parsed_marker: AuthorityMarker | None = None
+            fr_journal: dict[str, Any] | None = None
             owner_raw: dict[str, Any] | None = None
             prov: CheckoutProvenance | None = None
             if root_safe and self.root.exists():
-                if checkout_dir.exists():
+                if checkout_dir.exists() and (
+                    ignore_newly_created_dir_key != physical.key
+                ):
                     checkout_dir_exists = True
                     try:
                         validate_private_directory_readonly(checkout_dir)
                         marker_raw = private_read(checkout_dir / "marker.json")
                         owner_raw = private_read(checkout_dir / "owner.json")
+                        fr_raw = private_read(checkout_dir / "first-registration.json")
                     except (LlmCoordError, OSError) as exc:
                         ambiguous_reasons.append("corrupt_authority_record")
                         local_issues.append(
                             {"kind": "corrupt_authority_record", "detail": str(exc)}
                         )
                     else:
+                        if fr_raw is not None:
+                            try:
+                                fr_journal = parse_first_registration_journal(
+                                    fr_raw,
+                                    expected_key=physical.key,
+                                    expected_binding=physical.binding,
+                                )
+                            except LlmCoordError as exc:
+                                ambiguous_reasons.append(
+                                    "corrupt_first_registration_journal"
+                                )
+                                local_issues.append(
+                                    {
+                                        "kind": "corrupt_first_registration_journal",
+                                        "detail": str(exc),
+                                    }
+                                )
                         if marker_raw is not None:
                             try:
                                 parsed_marker = parse_authority_marker(marker_raw)
@@ -3979,6 +5240,19 @@ class PhysicalAuthority:
                                 local_issues.append(
                                     {"kind": "corrupt_marker", "detail": str(exc)}
                                 )
+                        if (
+                            fr_journal is not None
+                            and parsed_marker is not None
+                            and (
+                                parsed_marker.version
+                                != MARKER_VERSION_FIRST_REGISTRATION
+                                or parsed_marker.first_registration_id
+                                != fr_journal["first_registration_id"]
+                            )
+                        ):
+                            ambiguous_reasons.append(
+                                "first_registration_journal_contradicts_marker"
+                            )
                         if owner_raw is not None and (
                             owner_raw.get("checkout_path") is not None
                             and (
@@ -4070,7 +5344,10 @@ class PhysicalAuthority:
                 ):
                     ambiguous_reasons.append("local_regime_contradicts_marker")
 
-            inventory = self.legacy_inventory(profile_roots=profile_roots)
+            inventory = self._legacy_inventory(
+                profile_roots=profile_roots,
+                ignore_newly_created_dir_key=ignore_newly_created_dir_key,
+            )
             inv_entry = inventory["known_checkouts"].get(physical.key)
             unresolved = tuple(inventory["unresolved_registrations"])
             inv_issues = tuple([*local_issues, *inventory["issues"]])
@@ -4152,6 +5429,24 @@ class PhysicalAuthority:
 
             # Branch A: No marker.json currently on disk.
             if parsed_marker is None:
+                if fr_journal is not None:
+                    return CheckoutClassification(
+                        classification="missing",
+                        is_new=False,
+                        physical_key=physical.key,
+                        canonical_path=canonical_path,
+                        regime="workspace",
+                        regime_origin="first_registration",
+                        regime_generation=int(fr_journal["regime_generation"]),
+                        marker_version=None,
+                        first_registration_id=str(fr_journal["first_registration_id"]),
+                        requires_recovery=True,
+                        reasons=("interrupted_first_registration",),
+                        previous_paths=tuple(sorted(known_paths)),
+                        provenance=prov.to_dict() if prov is not None else None,
+                        unresolved_registrations=unresolved,
+                        inventory_issues=inv_issues,
+                    )
                 if local_bound:
                     reasons_a = ["missing_bound_marker"]
                     if prov is not None and prov.marker_pruned:

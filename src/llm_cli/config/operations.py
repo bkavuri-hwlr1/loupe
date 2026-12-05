@@ -31,6 +31,9 @@ _ALIASES = {
     "refuse_staged_paths": "core.refuse_staged_paths",
     "knowledge_index": "knowledge.index",
     "workspace_watchers": "workspace.watchers",
+    "workspace_claim_free_first_registration": (
+        "workspace.claim_free_first_registration"
+    ),
     "isolated_rebuild": "isolated.rebuild",
     "isolated_rebuild_cache": "isolated.rebuild.cache",
     "isolated_rebuild_cache_max_bytes": "isolated.rebuild.cache_max_bytes",

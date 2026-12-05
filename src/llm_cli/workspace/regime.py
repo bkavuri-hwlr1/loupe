@@ -725,10 +725,35 @@ class CutoverManager:
             "physical_key": physical.key,
             **{key: checkpoint_evidence[key] for key in _HISTORY_KEYS},
         }
-        return {
+        recorded_regime = connection.execute(
+            "SELECT regime_origin,first_registration_id FROM checkout_regimes "
+            "WHERE physical_key=?",
+            (physical.key,),
+        ).fetchone()
+        origin = regime.get("regime_origin")
+        if origin is None:
+            if recorded_regime is not None:
+                origin = str(recorded_regime["regime_origin"])
+            elif regime["regime"] in {"transition", "workspace"}:
+                origin = "cutover"
+            else:
+                origin = "legacy"
+        first_reg_id = regime.get("first_registration_id")
+        if first_reg_id is None and recorded_regime is not None:
+            first_reg_id = recorded_regime["first_registration_id"]
+        already_initialized = regime["regime"] == "workspace"
+        pending_conversion = regime["regime"] == "transition"
+        effective_observe = observe_source and not (
+            already_initialized and origin == "first_registration"
+        )
+        result: dict[str, Any] = {
             "physical_key": physical.key,
             "path": root,
             "regime": regime["regime"],
+            "regime_origin": origin,
+            "first_registration_id": first_reg_id,
+            "already_initialized": already_initialized,
+            "pending_conversion": pending_conversion,
             "generation": regime["generation"],
             "checkpoint": (
                 _digest(
@@ -737,10 +762,10 @@ class CutoverManager:
                         "source": source_checkpoint or _source_checkpoint(physical),
                     }
                 )
-                if observe_source
+                if effective_observe
                 else None
             ),
-            "checkpoint_observed": observe_source,
+            "checkpoint_observed": effective_observe,
             "history_checkpoint": _digest(history),
             **{
                 key: value
@@ -749,8 +774,14 @@ class CutoverManager:
             },
             "dispositions": dispositions,
             "blockers": blockers,
-            "ready": not blockers,
+            "ready": (not blockers) and (not already_initialized),
         }
+        if already_initialized and origin == "first_registration":
+            result["notice"] = (
+                "Checkout is already initialized in workspace regime via "
+                "first registration; no cutover is pending."
+            )
+        return result
 
     @staticmethod
     def _proven_legacy_history(
@@ -871,6 +902,20 @@ class CutoverManager:
                     "unfinished authority journal blocks cutover",
                 )
             if regime["regime"] != "legacy":
+                if regime.get("regime_origin") == "first_registration":
+                    raise LlmCoordError(
+                        ErrorCode.CUTOVER_BLOCKED,
+                        "checkout is already initialized in workspace regime via "
+                        "first registration; no cutover is needed",
+                        {
+                            "regime": regime["regime"],
+                            "regime_origin": "first_registration",
+                            "first_registration_id": regime.get(
+                                "first_registration_id"
+                            ),
+                            "already_initialized": True,
+                        },
+                    )
                 raise _error(
                     ErrorCode.CUTOVER_BLOCKED,
                     "checkout is already transitioning or workspace managed",
@@ -1010,7 +1055,9 @@ class CutoverManager:
             regime = self.authority.regime(physical.root)
             with self.store.connection() as connection:
                 connection.execute("BEGIN")
-                intent = self._intent(connection, physical.key, intent_id, checkpoint)
+                intent = self._intent(
+                    connection, physical.key, intent_id, checkpoint, regime=regime
+                )
                 return self._recovery_plan(connection, physical, regime, intent)
         finally:
             physical.close()
@@ -1021,12 +1068,48 @@ class CutoverManager:
         physical_key: str,
         identity: str,
         checkpoint: str | None,
+        *,
+        regime: dict[str, Any] | None = None,
     ) -> sqlite3.Row:
         intent = connection.execute(
             "SELECT * FROM cutover_intents WHERE intent_id=? AND physical_key=?",
             (identity, physical_key),
         ).fetchone()
         if intent is None:
+            if regime is not None and regime.get("regime_origin") == (
+                "first_registration"
+            ):
+                raise LlmCoordError(
+                    ErrorCode.CUTOVER_BLOCKED,
+                    "checkout is already initialized via first registration; "
+                    "no matching cutover intent exists",
+                    {
+                        "regime": regime.get("regime", "workspace"),
+                        "regime_origin": "first_registration",
+                        "first_registration_id": regime.get("first_registration_id"),
+                        "already_initialized": True,
+                    },
+                )
+            recorded = connection.execute(
+                "SELECT regime,regime_origin,first_registration_id "
+                "FROM checkout_regimes WHERE physical_key=?",
+                (physical_key,),
+            ).fetchone()
+            if (
+                recorded is not None
+                and str(recorded["regime_origin"]) == "first_registration"
+            ):
+                raise LlmCoordError(
+                    ErrorCode.CUTOVER_BLOCKED,
+                    "checkout is already initialized via first registration; "
+                    "no matching cutover intent exists",
+                    {
+                        "regime": str(recorded["regime"]),
+                        "regime_origin": "first_registration",
+                        "first_registration_id": recorded["first_registration_id"],
+                        "already_initialized": True,
+                    },
+                )
             raise _error(
                 ErrorCode.CUTOVER_BLOCKED, "cutover intent does not match this checkout"
             )
@@ -1352,8 +1435,11 @@ class CutoverManager:
         accept_current_history: str | None = None,
     ) -> dict[str, Any]:
         physical = pin.owner.physical
+        regime = self.authority.regime(physical.root)
         with self.store.connection() as connection:
-            intent = self._intent(connection, physical.key, identity, checkpoint)
+            intent = self._intent(
+                connection, physical.key, identity, checkpoint, regime=regime
+            )
         if pin.owner.marker["state"] != "clean" and (
             pin.owner.marker.get("journal_id") != identity
             or pin.owner.marker.get("journal_kind") != "regime_cutover"

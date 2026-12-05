@@ -140,6 +140,8 @@ def test_published_marker_can_be_observed_while_its_database_update_waits(
                 "generation": 0,
                 "intent_id": None,
                 "checkpoint": None,
+                "regime_origin": "legacy",
+                "first_registration_id": None,
             }
         ]
     finally:

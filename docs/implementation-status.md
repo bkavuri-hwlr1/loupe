@@ -1420,8 +1420,20 @@ registration lookups and published participating-profile snapshots, never
 reading conversations), fail-closed six-case classification (`old`, `missing`,
 `moved`, `pruned`, `new`, `ambiguous`), provenance preservation across
 `authority prune`, and the v3 first-registration marker parser without writing
-v3 markers yet. Regime selection (G7) and rollout evidence/default activation
-(G8) remain next.
+v3 markers yet. G7 implements claim-free first registration behind the opt-in
+`workspace.claim_free_first_registration` switch (default `false`): at first
+editable acquisition under `maintenance.lock` then `ownership.lock`, verified
+`new` checkouts journal `first-registration.json`, record provenance, and commit
+a v3 first-registration marker (`regime_origin = "first_registration"`) with
+idempotent crash replay and conflict refusal; non-`new` checkouts stay legacy or
+block fail-closed; `workspace status` and `cutover plan|status|export` expose
+regime origin while `cutover apply|resume|recovery` report already-initialized
+first-registration checkouts; `--claim-only`, `--exclusive`, `--fixture-write`,
+and non-shared-capable drivers refuse with `EXECUTION_CONTRACT_UNSUPPORTED`
+before creating tasks, sessions, or claims; and isolated sessions on
+`workspace`-regime checkouts now pass the repository target ref cleanly when
+inspecting detached worktrees. Rollout evidence and default activation (G8)
+remain next.
 
 **Wave 13 F6: offline semantic retrieval comparison (November 29, 2026) — F4
 gate: no-go.** Under the frozen
