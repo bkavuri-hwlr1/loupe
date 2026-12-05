@@ -1856,6 +1856,23 @@ workaround.
   the shared execution untouched.
 - D7's release notes replace 0.1.0a5's workaround paragraph.
 
+**Implemented (Wave 14).** `listed_source_paths` in `workspace/isolated.py`
+translates `_BudgetExceeded` from the unchanged 16 MiB / 30-second passive
+`git ls-files` listing into `LlmCoordError(ErrorCode.REPOSITORY_UNSAFE, ...)`
+naming the operation and budget (`{"budget": "bytes", "limit_bytes": 16777216}`
+or `{"budget": "time", "limit_seconds": 30}`, without a path count).
+`checkpoint_source_paths` passes its operation so shared admission, clean
+handoff and cutover (`CUTOVER_BLOCKED`) name themselves; isolated admission and
+later captures report `isolated source capture`. `_handoff` in
+`workspace/authority.py` turns listing-budget refusals into `recovery_error`
+(`CHECKOUT_FOREIGN_RECOVERY_REQUIRED`), keeping them retryable so startup
+recovery skips the checkout and leaves the daemon running with open isolated
+workspaces and in-flight shared executions untouched. Unit and integration tests
+reproduce both byte and time overruns across shared admission, isolated
+admission, cutover preview, clean handoff (direct and during a task), and daemon
+startup with an open isolated workspace and an in-flight shared execution. See
+[`docs/isolated-workspaces.md`](isolated-workspaces.md#admission-counts).
+
 ## Lane D — operations
 
 Run D1 → D2 → D3 in one session, in order: they share `cli/app.py`.

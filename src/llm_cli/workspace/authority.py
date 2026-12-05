@@ -802,7 +802,8 @@ def checkpoint_source_paths(
 ) -> tuple[str, ...]:
     from llm_cli.workspace.isolated import listed_source_paths
 
-    paths = listed_source_paths(root)
+    # A listing past Git's byte or time budget refuses with ``budget`` named.
+    paths = listed_source_paths(root, operation=operation)
     if len(paths) > max_paths:
         raise LlmCoordError(
             ErrorCode.REPOSITORY_UNSAFE,
@@ -2306,7 +2307,8 @@ class PhysicalAuthority:
 
         # Refusals keep the ownership code. Startup recovery skips that code
         # and retries at the next acquisition; any other code would park shared
-        # executions or quarantine isolated workspaces.
+        # executions or quarantine isolated workspaces. Count refusals carry
+        # ``limit``; listing-budget refusals carry ``budget``.
         def source_paths() -> tuple[str, ...]:
             try:
                 return checkpoint_source_paths(
@@ -2315,7 +2317,7 @@ class PhysicalAuthority:
                     operation="clean handoff",
                 )
             except LlmCoordError as exc:
-                if "limit" not in (exc.details or {}):
+                if not {"limit", "budget"} & (exc.details or {}).keys():
                     raise
                 raise recovery_error(exc.message, **(exc.details or {})) from exc
 
