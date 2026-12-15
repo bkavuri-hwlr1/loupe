@@ -30,7 +30,8 @@ HOMEBREW_NO_INSTALL_CLEANUP=1 brew upgrade loupe
 
 This keeps the old interpreter available if you missed a running daemon. Run
 your saved resume command after upgrading. To find an open session's ID, use
-`loupe --profile NAME session list --repo PATH`.
+`loupe --profile NAME session list --repo PATH`. Profiles, logins, and saved
+sessions are preserved; do not reopen an upgraded profile with an older binary.
 
 ## Remove
 

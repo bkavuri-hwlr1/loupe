@@ -1458,12 +1458,26 @@ semantic search; product code, defaults and dependencies are unchanged. See the
 [F6 report](experiments/semantic-retrieval-f6-2026-11-29.md) and
 [unmodified result](experiments/semantic-retrieval-f6-2026-11-29.json).
 
-Wave 14 is in progress in [`parallel-work-plan.md`](parallel-work-plan.md#at-a-glance-wave-14):
-C25 (clear refusals when Git's path listing exceeds its 16 MiB byte or
-30-second time budget, keeping handoffs retryable so daemon startup leaves open
-isolated workspaces and in-flight shared executions untouched) is implemented;
-claim-free first registration behind a switch (G7), a 24-hour multi-session
-soak (E5), and 0.1.0a6 with commit and branch exports (D7) remain.
+Wave 14 is merged in [`parallel-work-plan.md`](parallel-work-plan.md#at-a-glance-wave-14):
+C25 (#114, clear path-listing budget refusals keeping handoffs retryable),
+E5 (#115, 24-hour multi-session soak harness extensions; the 24-hour macOS soak
+run itself remains pending), and G7 (#117, claim-free first registration behind
+`[workspace] claim_free_first_registration = false`, off by default) are on
+`main`.
+
+0.1.0a6 is prepared from `main` (D7); see its
+[release notes](release-notes/0.1.0a6.md). It ships C23's commit and branch
+exports (control migration 35), G6's registration provenance, legacy inventory,
+and `v3` first-registration marker support (control migration 36), C25's clear
+path-listing budget refusals, G7's workspace runtime behind
+`[workspace] claim_free_first_registration = false` (off by default, so 0.1.0a6
+writes no `v3` markers under default settings while reading, protecting as
+permanent tombstones during `authority prune`, and operating existing `v3`
+checkouts for safe ADR 0011 rollback), and E5's soak harness extensions.
+`tests/fixtures/upgrade_in_place/releases.py` stays pinned to `v0.1.0a4` and
+`v0.1.0a5` until after `v0.1.0a6` is tagged and published; a profile built by
+the unmodified 0.1.0a5 source upgraded in place across migrations 35–36 and
+kept working. Rollout evidence and default activation (G8) remain next.
 
 The full phased design remains in
 [`llm-cli-implementation-plan.md`](llm-cli-implementation-plan.md).
