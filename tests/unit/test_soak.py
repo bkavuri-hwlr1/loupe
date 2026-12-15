@@ -218,6 +218,7 @@ def test_repeated_updates_and_undo_retain_previous_accepted_bytes(
 def test_all_pressures_and_negative_control_requirements(soak: ModuleType) -> None:
     args = soak.normalize(soak.parser().parse_args(["--all-pressures"]))
     assert args.cutover_checkout
+    assert args.first_registration_checkout
     assert args.watchers
     assert args.isolated_process
     assert args.ownership_loss
@@ -228,8 +229,11 @@ def test_all_pressures_and_negative_control_requirements(soak: ModuleType) -> No
         ("shared", "legacy", "shared", False),
         ("isolated", "legacy", "isolated", True),
         ("workspace-shared", "workspace", "shared", False),
+        ("first-reg-shared", "first_registration", "shared", False),
+        ("first-reg-isolated", "first_registration", "isolated", False),
     ]
     for flag in (
+        "--inject-first-registration-fallback",
         "--inject-missed-watch-event",
         "--inject-build-leak",
         "--inject-ownership-hold",
@@ -363,24 +367,32 @@ def test_e5_all_pressures_and_pmset_attachment_pass_end_to_end(
     assert result["disposable_root_removed"]
     assert not Path(result["root"]).exists()
     assert result["pressures"]["cutover_checkout"]
+    assert result["pressures"]["first_registration"]
     assert result["pressures"]["watchers"]
     assert result["pressures"]["isolated_process"]
     assert result["pressures"]["ownership_loss"]
-    assert "G7" in result["pressures"]["first_registration"]
     assert result["regimes"]["legacy"]["regime"] == "legacy"
     assert result["regimes"]["workspace"]["regime"] == "workspace"
     assert result["regimes"]["workspace"]["regime_origin"] == "cutover"
+    first_reg = result["regimes"]["first_registration"]
+    assert first_reg["regime"] == "workspace"
+    assert first_reg["regime_origin"] == "first_registration"
+    assert first_reg["marker_version"] == 3
+    assert first_reg["first_registration_id"]
+    assert first_reg["provenance_origin"] == "first_registration"
+    assert first_reg["db_provenance_origin"] == "first_registration"
     counters = result["counters"]
-    assert counters["regime_checks"] >= 6
-    assert counters["watch_bursts"] == 4
-    assert counters["watch_edits"] == 12
-    assert counters["watch_reported"] == 12
+    assert counters["regime_checks"] >= 9
+    assert counters["first_registration_oneshots"] == 2
+    assert counters["watch_bursts"] == 6
+    assert counters["watch_edits"] == 18
+    assert counters["watch_reported"] == 18
     assert counters["build_outputs"] == 2
     assert counters["build_publications_checked"] >= 4
     assert counters["idle_releases"] == 1
     assert counters["takeovers"] == 1
     assert counters["handbacks"] == 1
-    assert counters["handoff_notices"] >= 4
+    assert counters["handoff_notices"] >= 6
     assert counters["peer_publications"] == 1
     assert any(event["kind"] == "Wake" for event in result["power_events"])
     samples_lines = [
@@ -392,6 +404,41 @@ def test_e5_all_pressures_and_pmset_attachment_pass_end_to_end(
     assert samples_lines[-1]["final"] is True
 
 
+def test_first_registration_checkout_passes_end_to_end(
+    soak: ModuleType, tmp_path: Path
+) -> None:
+    args = options(
+        soak,
+        tmp_path,
+        "--first-registration-checkout",
+        "--max-cycles",
+        "2",
+    )
+    args.duration = 60
+    result = soak.run(args)
+    assert result["status"] == "passed", result
+    assert result["cycles"] == 2
+    assert result["restarts"] == 2
+    assert result["disposable_root_removed"]
+    assert result["pressures"] == {
+        "cutover_checkout": False,
+        "first_registration": True,
+        "watchers": False,
+        "isolated_process": False,
+        "ownership_loss": False,
+    }
+    assert result["regimes"]["legacy"]["regime"] == "legacy"
+    assert result["regimes"]["legacy"]["marker_version"] == 1
+    first_reg = result["regimes"]["first_registration"]
+    assert first_reg["regime"] == "workspace"
+    assert first_reg["regime_origin"] == "first_registration"
+    assert first_reg["marker_version"] == 3
+    assert first_reg["first_registration_id"]
+    assert first_reg["provenance_origin"] == "first_registration"
+    assert first_reg["db_provenance_origin"] == "first_registration"
+    assert result["counters"]["first_registration_oneshots"] == 2
+
+
 def test_injected_regime_change_fails_soak(soak: ModuleType, tmp_path: Path) -> None:
     result = soak.run(
         options(soak, tmp_path, "--cutover-checkout", "--inject-regime-change")
@@ -399,6 +446,25 @@ def test_injected_regime_change_fails_soak(soak: ModuleType, tmp_path: Path) -> 
     try:
         assert result["status"] == "failed", result
         assert "regime or origin changed unexpectedly" in result["failure"]
+    finally:
+        shutil.rmtree(result["root"])
+
+
+def test_injected_first_registration_fallback_fails_soak(
+    soak: ModuleType, tmp_path: Path
+) -> None:
+    result = soak.run(
+        options(
+            soak,
+            tmp_path,
+            "--first-registration-checkout",
+            "--inject-first-registration-fallback",
+        )
+    )
+    try:
+        assert result["status"] == "failed", result
+        assert "regime or origin changed unexpectedly" in result["failure"]
+        assert "first_registration" in result["failure"]
     finally:
         shutil.rmtree(result["root"])
 
