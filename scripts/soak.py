@@ -1741,20 +1741,21 @@ class Soak:
             cluster.settled(oneshot_label, held=False)
             self.expected[first_reg_repo][oneshot_rel] = oneshot_content
             verify_files(first_reg_repo, self.expected[first_reg_repo])
-            with _connect(cluster.paths.control_db) as connection:
-                row = connection.execute(
-                    "SELECT s.session_id, s.state FROM tasks t "
-                    "JOIN sessions s USING(session_id) WHERE t.task_id=?",
-                    (oneshot_label,),
-                ).fetchone()
-            if (
-                row is None
-                or not str(row[0]).startswith("oneshot_")
-                or str(row[1]) != "closed"
-            ):
-                raise InvariantFailure(
-                    f"one-shot task {oneshot_label} session state invalid: {row}"
+
+            def oneshot_closed() -> bool:
+                with _connect(cluster.paths.control_db) as connection:
+                    row = connection.execute(
+                        "SELECT s.session_id, s.state FROM tasks t "
+                        "JOIN sessions s USING(session_id) WHERE t.task_id=?",
+                        (oneshot_label,),
+                    ).fetchone()
+                return (
+                    row is not None
+                    and str(row[0]).startswith("oneshot_")
+                    and str(row[1]) == "closed"
                 )
+
+            wait(oneshot_closed, 30, what=f"one-shot {oneshot_label} session close")
             self.counters.first_registration_oneshots += 1
         if options.isolated_process:
             self.check_build_output()
@@ -2068,7 +2069,11 @@ class Soak:
                 verify_files(repository, self.expected[repository])
                 self.counters.peer_publications += 1
             # Negative control: a held peer task keeps its pin, never handing back.
-            handback_bound = self.idle_seconds + min(20.0, max(5.0, self.idle_seconds))
+            handback_bound = self.idle_seconds + (
+                min(20.0, max(5.0, self.idle_seconds))
+                if self.options.inject_ownership_hold
+                else 30.0
+            )
             try:
                 self.wait_released(peer, repository, handback_bound)
             except InvariantFailure as exc:

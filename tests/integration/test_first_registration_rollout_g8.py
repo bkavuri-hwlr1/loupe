@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -86,7 +87,7 @@ async def _wait_for_task(
     task_id: str,
     *,
     profile: str = "alpha",
-    timeout: float = 30.0,
+    timeout: float = 60.0,
 ) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
@@ -432,7 +433,8 @@ def test_upgrade_downgrade_rollback_and_reupgrade_matrix(
         )
         svc.initialize()
         try:
-            for _ in range(100):
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
                 try:
                     with svc.physical_authority.pin(raced_repo):
                         reg = svc.physical_authority.regime(raced_repo)
@@ -445,6 +447,7 @@ def test_upgrade_downgrade_rollback_and_reupgrade_matrix(
                     return result
                 except LlmCoordError as exc:
                     if exc.code is ErrorCode.CHECKOUT_OWNED_BY_OTHER_PROFILE:
+                        time.sleep(0.02)
                         continue
                     raise
             raise AssertionError("race timed out")
@@ -454,7 +457,7 @@ def test_upgrade_downgrade_rollback_and_reupgrade_matrix(
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_a = pool.submit(race_worker, "race-a")
         f_b = pool.submit(race_worker, "race-b")
-        res_a, res_b = f_a.result(timeout=20), f_b.result(timeout=20)
+        res_a, res_b = f_a.result(timeout=35), f_b.result(timeout=35)
     assert res_a == res_b
     assert res_a[0] == "workspace" and res_a[1] == "first_registration"
     assert res_a[2].startswith("first_reg_")

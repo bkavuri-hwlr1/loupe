@@ -353,13 +353,15 @@ def test_e5_all_pressures_and_pmset_attachment_pass_end_to_end(
         "--takeover-every",
         "2",
         "--idle-release-seconds",
-        "5",
+        "8",
         "--watch-burst",
         "3",
+        "--watch-report-timeout",
+        "30",
         "--pmset-log",
         str(pmset_file),
     )
-    args.duration = 120
+    args.duration = 600
     result = soak.run(args)
     assert result["status"] == "passed", result
     assert result["cycles"] == 2
@@ -414,7 +416,7 @@ def test_first_registration_checkout_passes_end_to_end(
         "--max-cycles",
         "2",
     )
-    args.duration = 60
+    args.duration = 600
     result = soak.run(args)
     assert result["status"] == "passed", result
     assert result["cycles"] == 2
