@@ -6,12 +6,12 @@ Run from an all-extras development environment: python scripts/soak.py
 physical authority are disposable; no configured user provider is constructed.
 
 E5 adds pressure options for ADR 0011's rollout evidence (G8): a checkout cut
-over to ``workspace`` next to the legacy one (``--cutover-checkout``), native
-watchers with outside-edit bursts (``--watchers``), an isolated process
-workspace writing build output (``--isolated-process``) and ownership loss
-through idle releases and a second disposable profile (``--ownership-loss``).
-``--all-pressures`` enables all four. G7's first-registration switch is not
-merged yet, so this harness has no option for it; G8 adds one.
+over to ``workspace`` next to the legacy one (``--cutover-checkout``), a
+brand-new checkout initialized via G7's claim-free first registration
+(``--first-registration-checkout``), native watchers with outside-edit bursts
+(``--watchers``), an isolated process workspace writing build output
+(``--isolated-process``) and ownership loss through idle releases and a second
+disposable profile (``--ownership-loss``). ``--all-pressures`` enables all five.
 """
 
 from __future__ import annotations
@@ -41,15 +41,13 @@ from llm_cli.errors import LlmCoordError
 from llm_cli.paths import AppPaths
 from llm_cli.protocol.client import DaemonClient
 from llm_cli.providers.base import ModelTurn, ToolCallRequest, ToolCallResult
+from llm_cli.workspace.installation import private_write
 
 MAIN_PROFILE = "soak"
 PEER_PROFILE = "soak-peer"
 # Every build output carries this prefix, so one search finds any cycle's.
 BUILD_MARKER = "LOUPE-SOAK-BUILD-"
 WATCHED_FILES = 24
-FIRST_REGISTRATION_NOTE = (
-    "not exercised: G7's first-registration switch is not merged; G8 adds it"
-)
 PROCESS_ACTIVE_STATES = frozenset({"starting", "running", "stopping"})
 
 
@@ -138,6 +136,13 @@ def parser() -> argparse.ArgumentParser:
         "the legacy one, with its own shared conversation",
     )
     pressure.add_argument(
+        "--first-registration-checkout",
+        action="store_true",
+        help="enable [workspace] claim_free_first_registration = true after "
+        "legacy/cutover setup and open a third checkout via G7's "
+        "first-registration path (v3 marker, shared + isolated + one-shot)",
+    )
+    pressure.add_argument(
         "--watchers",
         action="store_true",
         help="run native file watchers and burst outside edits each cycle into "
@@ -183,8 +188,8 @@ def parser() -> argparse.ArgumentParser:
     pressure.add_argument(
         "--all-pressures",
         action="store_true",
-        help="enable --cutover-checkout, --watchers, --isolated-process and "
-        "--ownership-loss",
+        help="enable --cutover-checkout, --first-registration-checkout, "
+        "--watchers, --isolated-process and --ownership-loss",
     )
     power = result.add_argument_group("power and sleep evidence")
     power.add_argument(
@@ -217,6 +222,12 @@ def parser() -> argparse.ArgumentParser:
         help="negative control: cut the legacy checkout over mid-run",
     )
     control.add_argument(
+        "--inject-first-registration-fallback",
+        action="store_true",
+        help="negative control (with --first-registration-checkout): "
+        "downgrades the first-registration marker and provenance mid-run",
+    )
+    control.add_argument(
         "--inject-missed-watch-event",
         action="store_true",
         help="negative control (with --watchers): the daemon drops watcher "
@@ -241,10 +252,12 @@ def normalize(options: argparse.Namespace) -> argparse.Namespace:
     """Apply --all-pressures and refuse controls without their pressure."""
     if options.all_pressures:
         options.cutover_checkout = True
+        options.first_registration_checkout = True
         options.watchers = True
         options.isolated_process = True
         options.ownership_loss = True
     for control, pressure in (
+        ("inject_first_registration_fallback", "first_registration_checkout"),
         ("inject_missed_watch_event", "watchers"),
         ("inject_build_leak", "isolated_process"),
         ("inject_ownership_hold", "ownership_loss"),
@@ -262,11 +275,10 @@ def lanes(options: argparse.Namespace) -> list[Lane]:
         Lane("isolated", "legacy", "isolated"),
     ]
     if options.cutover_checkout:
-        # Isolated tasks on a cutover (workspace-regime) checkout currently fail
-        # at task.run due to a baseline product defect in daemon/service.py
-        # (inspect_repository called on the detached isolated worktree path).
-        # Tracked for G7/follow-up; enable a workspace-isolated lane once fixed.
         result.append(Lane("workspace-shared", "workspace", "shared"))
+    if options.first_registration_checkout:
+        result.append(Lane("first-reg-shared", "first_registration", "shared"))
+        result.append(Lane("first-reg-isolated", "first_registration", "isolated"))
     if options.isolated_process:
         result = [
             dataclasses.replace(lane, process=True) if lane.name == "isolated" else lane
@@ -900,6 +912,17 @@ class Daemon:
                 result.append((str(entry["relative_path"]), body))
         return result
 
+    def restart(self) -> None:
+        """Cleanly restart the daemon so updated config.toml takes effect."""
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=5)
+        self.start()
+
     def close(self) -> None:
         try:
             if self.process is not None and self.process.poll() is None:
@@ -911,6 +934,39 @@ class Daemon:
                     self.process.wait(timeout=5)
         finally:
             self.log.close()
+
+
+def build_soak_config(
+    *,
+    watchers: bool,
+    isolated_process: bool,
+    claim_free_first_registration: bool,
+) -> str:
+    """Build valid config.toml contents with at most one [workspace] section."""
+    lines: list[str] = []
+    workspace_lines: list[str] = []
+    if watchers:
+        workspace_lines.append('watchers = "auto"')
+    if claim_free_first_registration:
+        workspace_lines.append("claim_free_first_registration = true")
+    if workspace_lines:
+        lines.append("[workspace]")
+        lines.extend(workspace_lines)
+    if isolated_process:
+        lines.append("[agent]")
+        lines.append('commands = "allow"')
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def write_profile_config(
+    root: Path, profile: str, env: Mapping[str, str], config: str
+) -> None:
+    paths = AppPaths.resolve(profile, environ=env, home=root / "home")
+    paths.config_dir.mkdir(parents=True, exist_ok=True)
+    if config:
+        paths.config_file.write_text(config)
+    elif paths.config_file.exists():
+        paths.config_file.unlink()
 
 
 class Cluster(Daemon):
@@ -952,9 +1008,7 @@ class Cluster(Daemon):
         }
         (root / "frozen-soak.py").write_bytes(Path(__file__).read_bytes())
         if config:
-            paths = AppPaths.resolve(MAIN_PROFILE, environ=env, home=root / "home")
-            paths.config_dir.mkdir(parents=True, exist_ok=True)
-            paths.config_file.write_text(config)
+            write_profile_config(root, MAIN_PROFILE, env, config)
         self.samples: list[dict[str, float | int]] = []
         super().__init__(root, MAIN_PROFILE, env)
         try:
@@ -1114,6 +1168,7 @@ class Counters:
     handbacks: int = 0
     handoff_notices: int = 0
     peer_publications: int = 0
+    first_registration_oneshots: int = 0
     clock_gaps: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -1136,12 +1191,11 @@ class Soak:
         self.peer: Daemon | None = None
         self.peer_credentials: dict[str, dict[str, str]] = {}
         self.stop = threading.Event()
-        config = ""
-        if options.watchers:
-            config += '[workspace]\nwatchers = "auto"\n'
-        if options.isolated_process:
-            # Scripted tasks have no interactive approver.
-            config += '[agent]\ncommands = "allow"\n'
+        config = build_soak_config(
+            watchers=bool(options.watchers),
+            isolated_process=bool(options.isolated_process),
+            claim_free_first_registration=False,
+        )
         harness: dict[str, Any] = {
             "idle_release_seconds": options.idle_release_seconds,
             "watch_health": bool(options.watchers),
@@ -1161,36 +1215,82 @@ class Soak:
     def repository(self, lane: Lane) -> Path:
         return self.cluster.repositories[lane.checkout]
 
+    def _open_lane_session(self, lane: Lane) -> None:
+        cluster = self.cluster
+        files = self.expected.setdefault(self.repository(lane), {})
+        if not self.options.growing_paths:
+            files[f"docs/{lane.name}.txt"] = f"base {lane.name}\n"
+        secret = "disposable-" + lane.name
+        creds = {"session_id": "session-" + lane.name, "resume_secret": secret}
+        opened = cluster.rpc(
+            "session.open",
+            path=str(self.repository(lane)),
+            session_id=creds["session_id"],
+            resume_token_hash=hashlib.sha256(secret.encode()).hexdigest(),
+            provider=SoakProvider.name,
+            model=lane.mode,
+            workspace=lane.mode,
+            **({"approved_runtime_files": [".env"]} if lane.mode == "isolated" else {}),
+        )
+        cluster.rpc("session.ack", **creds, sequence=opened["bootstrap_sequence"])
+        self.credentials[lane.name] = creds
+
     def setup(self) -> None:
         cluster = self.cluster
         if "workspace" in cluster.repositories:
             self.cutover(cluster.repositories["workspace"], "soak-cutover")
-        for lane in self.lanes:
-            files = self.expected.setdefault(self.repository(lane), {})
-            if not self.options.growing_paths:
-                files[f"docs/{lane.name}.txt"] = f"base {lane.name}\n"
         # Open the long-lived conversations before the outside writer starts.
         # Opening a new private checkout deliberately requires a stable creation
         # snapshot; this workload measures concurrent use of open conversations.
         for lane in self.lanes:
-            secret = "disposable-" + lane.name
-            creds = {"session_id": "session-" + lane.name, "resume_secret": secret}
-            opened = cluster.rpc(
-                "session.open",
-                path=str(self.repository(lane)),
-                session_id=creds["session_id"],
-                resume_token_hash=hashlib.sha256(secret.encode()).hexdigest(),
-                provider=SoakProvider.name,
-                model=lane.mode,
-                workspace=lane.mode,
-                **(
-                    {"approved_runtime_files": [".env"]}
-                    if lane.mode == "isolated"
-                    else {}
-                ),
+            if lane.checkout != "first_registration":
+                self._open_lane_session(lane)
+        if self.options.ownership_loss:
+            self.peer = Daemon(self.root, PEER_PROFILE, cluster.env)
+            for repository in cluster.repositories.values():
+                self.peer.rpc("repo.add", path=str(repository))
+        if self.options.first_registration_checkout:
+            # Verify legacy and cutover checkouts kept their authentic regimes
+            # with claim_free_first_registration = false before enabling it.
+            legacy_reg = self.observed_regime(cluster.repositories["legacy"])
+            if legacy_reg["regime"] != "legacy" or legacy_reg["marker_version"] != 1:
+                raise InvariantFailure(f"legacy checkout started {legacy_reg}")
+            if "workspace" in cluster.repositories:
+                ws_reg = self.observed_regime(cluster.repositories["workspace"])
+                if (
+                    ws_reg["regime"],
+                    ws_reg["regime_origin"],
+                    ws_reg["marker_version"],
+                ) != ("workspace", "cutover", 2):
+                    raise InvariantFailure(f"cutover checkout is {ws_reg}")
+            enabled_config = build_soak_config(
+                watchers=bool(self.options.watchers),
+                isolated_process=bool(self.options.isolated_process),
+                claim_free_first_registration=True,
             )
-            cluster.rpc("session.ack", **creds, sequence=opened["bootstrap_sequence"])
-            self.credentials[lane.name] = creds
+            write_profile_config(self.root, MAIN_PROFILE, cluster.env, enabled_config)
+            cluster.restart()
+            for creds in self.credentials.values():
+                cluster.rpc("session.resume", **creds)
+            if self.peer is not None:
+                self.peer.restart()
+            first_reg_repo = self.root / "repository-first-registration"
+            make_repository(
+                first_reg_repo,
+                [
+                    lane.name
+                    for lane in self.lanes
+                    if lane.checkout == "first_registration"
+                ],
+            )
+            cluster.repositories["first_registration"] = first_reg_repo
+            self.editor.repositories.append(first_reg_repo)
+            cluster.rpc("repo.add", path=str(first_reg_repo))
+            if self.peer is not None:
+                self.peer.rpc("repo.add", path=str(first_reg_repo))
+            for lane in self.lanes:
+                if lane.checkout == "first_registration":
+                    self._open_lane_session(lane)
         for name, repository in cluster.repositories.items():
             self.regimes[name] = self.observed_regime(repository)
         if self.regimes["legacy"]["regime"] != "legacy":
@@ -1200,10 +1300,22 @@ class Soak:
             self.regimes["workspace"]["regime_origin"],
         ) != ("workspace", "cutover"):
             raise InvariantFailure(f"cutover checkout is {self.regimes['workspace']}")
-        if self.options.ownership_loss:
-            self.peer = Daemon(self.root, PEER_PROFILE, cluster.env)
-            for repository in cluster.repositories.values():
-                self.peer.rpc("repo.add", path=str(repository))
+        if "first_registration" in self.regimes:
+            fr = self.regimes["first_registration"]
+            first_reg_id = fr.get("first_registration_id")
+            if (
+                fr.get("regime") != "workspace"
+                or fr.get("regime_origin") != "first_registration"
+                or fr.get("marker_version") != 3
+                or not isinstance(first_reg_id, str)
+                or not first_reg_id
+                or fr.get("provenance_origin") != "first_registration"
+                or fr.get("db_provenance_origin") != "first_registration"
+                or fr.get("provenance_first_registration_id") != first_reg_id
+                or fr.get("db_provenance_first_registration_id") != first_reg_id
+            ):
+                raise InvariantFailure(f"first_registration checkout is {fr}")
+            self.check_first_registration_claims()
         self.editor.thread.start()
 
     def cutover(self, repository: Path, intent: str) -> None:
@@ -1218,33 +1330,184 @@ class Soak:
             dispositions={},
         )
 
-    def observed_regime(self, repository: Path) -> dict[str, Any]:
+    def observed_regime(
+        self, repository: Path, name: str | None = None
+    ) -> dict[str, Any]:
         """Regime evidence from the daemon's marker view and durable provenance."""
-        status = self.cluster.authority(repository)
+        label = name or repository.name
+        try:
+            status = self.cluster.authority(repository)
+        except LlmCoordError as exc:
+            raise InvariantFailure(
+                f"regime or origin changed unexpectedly for {label}: {exc}"
+            ) from exc
+        physical_key = status.get("physical_key")
+        if not isinstance(physical_key, str) or not physical_key:
+            raise InvariantFailure(
+                f"regime or origin changed unexpectedly for {label}: {status}"
+            )
+        marker_file = (
+            self.root
+            / "physical-authority"
+            / "v1"
+            / "checkouts"
+            / physical_key
+            / "marker.json"
+        )
+        marker = json.loads(marker_file.read_text()) if marker_file.exists() else {}
+        marker_ver = marker.get("version")
+        if marker_ver == 1:
+            marker_origin: str | None = "legacy"
+        elif marker_ver == 2:
+            marker_origin = "cutover"
+        elif marker_ver == 3:
+            marker_origin = marker.get("regime_origin")
+        else:
+            marker_origin = None
         provenance_file = (
             self.root
             / "physical-authority"
             / "v1"
             / "provenance"
-            / f"{status['physical_key']}.json"
+            / f"{physical_key}.json"
         )
         provenance = (
             json.loads(provenance_file.read_text()) if provenance_file.exists() else {}
         )
+        with _connect(self.cluster.paths.control_db) as connection:
+            db_row = connection.execute(
+                "SELECT regime, regime_origin, regime_generation, marker_version, "
+                "first_registration_id FROM checkout_registration_provenance "
+                "WHERE physical_key=?",
+                (physical_key,),
+            ).fetchone()
         return {
             "regime": status.get("regime"),
             "regime_origin": status.get("regime_origin"),
             "generation": status.get("generation"),
             "execution_contract": status.get("execution_contract"),
+            "first_registration_id": status.get("first_registration_id"),
+            "marker_version": marker_ver,
+            "marker_origin": marker_origin,
+            "marker_first_registration_id": marker.get("first_registration_id"),
             "provenance_regime": provenance.get("regime"),
             "provenance_origin": provenance.get("regime_origin"),
             "provenance_generation": provenance.get("regime_generation"),
+            "provenance_marker_version": provenance.get("marker_version"),
+            "provenance_first_registration_id": provenance.get("first_registration_id"),
+            "db_provenance_regime": db_row[0] if db_row else None,
+            "db_provenance_origin": db_row[1] if db_row else None,
+            "db_provenance_generation": db_row[2] if db_row else None,
+            "db_provenance_marker_version": db_row[3] if db_row else None,
+            "db_provenance_first_registration_id": db_row[4] if db_row else None,
         }
+
+    def check_first_registration_claims(self) -> None:
+        if "first_registration" not in self.cluster.repositories:
+            return
+        repository = self.cluster.repositories["first_registration"]
+        if self.cluster.rpc("claim.list", path=str(repository)):
+            raise InvariantFailure(
+                "legacy claim returned for first_registration checkout"
+            )
+        for daemon in (self.cluster, self.peer):
+            if daemon is None:
+                continue
+            with _connect(daemon.paths.control_db) as connection:
+                count = connection.execute(
+                    "SELECT count(*) FROM claims cl "
+                    "JOIN checkouts ch ON ch.repo_key = cl.repo_key "
+                    "WHERE ch.canonical_path = ?",
+                    (str(repository),),
+                ).fetchone()[0]
+            if count:
+                raise InvariantFailure(
+                    f"legacy claim row recorded in {daemon.profile} for "
+                    f"first_registration checkout: {count}"
+                )
 
     def check_regimes(self) -> None:
         for name, repository in self.cluster.repositories.items():
-            check_regime(name, self.regimes[name], self.observed_regime(repository))
+            check_regime(
+                name, self.regimes[name], self.observed_regime(repository, name=name)
+            )
             self.counters.regime_checks += 1
+        self.check_first_registration_claims()
+
+    def check_first_registration_final(self) -> None:
+        if "first_registration" not in self.cluster.repositories:
+            return
+        repository = self.cluster.repositories["first_registration"]
+        status = self.cluster.authority(repository)
+        physical_key = str(status["physical_key"])
+        marker_file = (
+            self.root
+            / "physical-authority"
+            / "v1"
+            / "checkouts"
+            / physical_key
+            / "marker.json"
+        )
+        marker = json.loads(marker_file.read_text())
+        expected = self.regimes["first_registration"]
+        if (
+            marker.get("version") != 3
+            or marker.get("state") != "clean"
+            or marker.get("regime") != "workspace"
+            or marker.get("regime_origin") != "first_registration"
+            or marker.get("first_registration_id") != expected["first_registration_id"]
+        ):
+            raise InvariantFailure(
+                f"first_registration v3 marker invalid at end of run: {marker}"
+            )
+        self.check_regimes()
+
+    def _inject_first_registration_fallback(self) -> None:
+        """Negative control: downgrade the first_registration marker & provenance."""
+        self.editor.pause()
+        try:
+            repository = self.cluster.repositories["first_registration"]
+            physical_key = str(self.cluster.authority(repository)["physical_key"])
+            marker_file = (
+                self.root
+                / "physical-authority"
+                / "v1"
+                / "checkouts"
+                / physical_key
+                / "marker.json"
+            )
+            marker = json.loads(marker_file.read_text())
+            downgraded_marker = {
+                "version": 1,
+                "physical_key": marker["physical_key"],
+                "binding": marker["binding"],
+                "generation": marker["generation"],
+                "state": marker["state"],
+                "execution_contract": "claim_backed_v1",
+                "owner_profile": marker["owner_profile"],
+                "database_instance_id": marker["database_instance_id"],
+                "daemon_boot": marker["daemon_boot"],
+                "checkout_id": marker.get("checkout_id"),
+                "journal_id": marker.get("journal_id"),
+                "journal_kind": marker.get("journal_kind"),
+            }
+            private_write(marker_file, downgraded_marker)
+            provenance_file = (
+                self.root
+                / "physical-authority"
+                / "v1"
+                / "provenance"
+                / f"{physical_key}.json"
+            )
+            provenance = json.loads(provenance_file.read_text())
+            provenance["regime"] = "legacy"
+            provenance["regime_origin"] = "legacy"
+            provenance["regime_generation"] = 0
+            provenance["marker_version"] = 1
+            provenance["first_registration_id"] = None
+            private_write(provenance_file, provenance)
+        finally:
+            self.editor.resume()
 
     def ensure_owned(self) -> None:
         """Cleanly reacquire any checkout that idle-released (e.g. after sleep)."""
@@ -1443,6 +1706,57 @@ class Soak:
                     raise InvariantFailure(f"undo did not publish: {result}")
                 files[work.path] = work.previous
                 verify_files(repository, files)
+        if options.first_registration_checkout:
+            first_reg_repo = cluster.repositories["first_registration"]
+            oneshot_label = f"oneshot-{completed}"
+            oneshot_rel = (
+                f"docs/{oneshot_label}.txt"
+                if options.growing_paths
+                else "docs/first-reg-oneshot.txt"
+            )
+            oneshot_content = (
+                f"oneshot seed {options.seed} cycle {completed} "
+                f"nonce {self.rng.randrange(1 << 32)}\n"
+            )
+            cluster.rpc(
+                "task.run",
+                path=str(first_reg_repo),
+                task_id=oneshot_label,
+                scopes=["docs/"],
+                provider=SoakProvider.name,
+                model="one-shot",
+                title="SOAK "
+                + json.dumps(
+                    {
+                        "label": oneshot_label,
+                        "path": oneshot_rel,
+                        "content": oneshot_content,
+                    }
+                ),
+            )
+            self.pending_releases.add(oneshot_label)
+            wait(ready_for(oneshot_label), what=f"{oneshot_label} edit")
+            (signals / (oneshot_label + ".release")).touch()
+            self.pending_releases.discard(oneshot_label)
+            cluster.settled(oneshot_label, held=False)
+            self.expected[first_reg_repo][oneshot_rel] = oneshot_content
+            verify_files(first_reg_repo, self.expected[first_reg_repo])
+
+            def oneshot_closed() -> bool:
+                with _connect(cluster.paths.control_db) as connection:
+                    row = connection.execute(
+                        "SELECT s.session_id, s.state FROM tasks t "
+                        "JOIN sessions s USING(session_id) WHERE t.task_id=?",
+                        (oneshot_label,),
+                    ).fetchone()
+                return (
+                    row is not None
+                    and str(row[0]).startswith("oneshot_")
+                    and str(row[1]) == "closed"
+                )
+
+            wait(oneshot_closed, 30, what=f"one-shot {oneshot_label} session close")
+            self.counters.first_registration_oneshots += 1
         if options.isolated_process:
             self.check_build_output()
         if options.watchers:
@@ -1454,6 +1768,9 @@ class Soak:
                 self.cutover(cluster.repository, "soak-unexpected-cutover")
             finally:
                 self.editor.resume()
+        if options.inject_first_registration_fallback and completed == 0:
+            # Negative control: downgrade the first_registration marker & provenance.
+            self._inject_first_registration_fallback()
         self.check_regimes()
         return last_restart
 
@@ -1600,6 +1917,30 @@ class Soak:
             bound,
             what=f"{daemon.profile} idle release of {repository.name}",
         )
+        if repository == self.cluster.repositories.get("first_registration"):
+            expected = self.regimes["first_registration"]
+            physical_key = str(daemon.authority(repository)["physical_key"])
+            marker = json.loads(
+                (
+                    self.root
+                    / "physical-authority"
+                    / "v1"
+                    / "checkouts"
+                    / physical_key
+                    / "marker.json"
+                ).read_text()
+            )
+            if (
+                marker.get("version") != 3
+                or marker.get("state") != "clean"
+                or marker.get("regime_origin") != "first_registration"
+                or marker.get("first_registration_id")
+                != expected["first_registration_id"]
+            ):
+                raise InvariantFailure(
+                    f"first_registration marker dirty or downgraded on release: "
+                    f"{marker}"
+                )
         return time.monotonic() - started
 
     def reacquire(self, previous_by_checkout: Mapping[str, str]) -> None:
@@ -1728,7 +2069,11 @@ class Soak:
                 verify_files(repository, self.expected[repository])
                 self.counters.peer_publications += 1
             # Negative control: a held peer task keeps its pin, never handing back.
-            handback_bound = self.idle_seconds + min(20.0, max(5.0, self.idle_seconds))
+            handback_bound = self.idle_seconds + (
+                min(20.0, max(5.0, self.idle_seconds))
+                if self.options.inject_ownership_hold
+                else 30.0
+            )
             try:
                 self.wait_released(peer, repository, handback_bound)
             except InvariantFailure as exc:
@@ -1797,16 +2142,17 @@ def run(options: argparse.Namespace) -> dict[str, Any]:
         "lanes": [lane.name for lane in lanes(options)],
         "pressures": {
             "cutover_checkout": bool(options.cutover_checkout),
+            "first_registration": bool(options.first_registration_checkout),
             "watchers": bool(options.watchers),
             "isolated_process": bool(options.isolated_process),
             "ownership_loss": bool(options.ownership_loss),
-            "first_registration": FIRST_REGISTRATION_NOTE,
         },
         "injected": sorted(
             name
             for name in (
                 "inject_lost_write",
                 "inject_regime_change",
+                "inject_first_registration_fallback",
                 "inject_missed_watch_event",
                 "inject_build_leak",
                 "inject_ownership_hold",
@@ -1937,6 +2283,7 @@ def run(options: argparse.Namespace) -> dict[str, Any]:
         soak.check_regimes()
         soak.close_sessions()
         cluster.invariants(soak.expected, final=True)
+        soak.check_first_registration_final()
         final_sample = cluster.sample()
         append_jsonl(
             samples_path,
