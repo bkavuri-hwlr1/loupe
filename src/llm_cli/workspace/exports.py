@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import os
+import posixpath
 import stat
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -41,9 +42,10 @@ from llm_cli.workspace.broker import (
     MAX_SHARED_TEXT_BYTES,
     load_candidate_content,
 )
-from llm_cli.workspace.hydration import _bounded_git
+from llm_cli.workspace.hydration import _bounded_git, _BudgetExceeded
 from llm_cli.workspace.identity import (
     ABSENT,
+    SYMLINK_MODE,
     FileIdentity,
     ObjectKind,
     content_identity,
@@ -188,14 +190,62 @@ class _Source:
     attempt: int | None = None
 
 
+def _resolve_exported_symlink(relative_path: str, target_bytes: bytes) -> str:
+    try:
+        text = target_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _unsafe(
+            "runtime or excluded source cannot be exported", relative_path
+        ) from None
+    if not text or "\x00" in text or "\\" in text or text.startswith("/"):
+        raise _unsafe("runtime or excluded source cannot be exported", relative_path)
+    resolved = posixpath.normpath(
+        posixpath.join(posixpath.dirname(relative_path), text)
+    )
+    if resolved == ".":
+        raise _unsafe("runtime or excluded source cannot be exported", relative_path)
+    try:
+        return normalize_changed_path(resolved)
+    except ValueError:
+        raise _unsafe(
+            "runtime or excluded source cannot be exported", relative_path
+        ) from None
+
+
 def check_export_privacy(
-    root: Path, files: tuple[BatchFile, ...], runtime: tuple[str, ...]
+    root: Path,
+    files: tuple[BatchFile, ...],
+    runtime: tuple[str, ...],
+    *,
+    fallback_root: Path | None = None,
 ) -> None:
     for path in runtime:
         if not isinstance(path, str) or normalize_changed_path(path) != path:
             raise _unsafe("source export runtime policy is invalid")
+    policy_root = root if root.is_dir() else fallback_root
+    if policy_root is None or not policy_root.is_dir():
+        raise _unsafe("export source is unavailable")
     paths = [item.relative_path for item in files]
-    excluded = excluded_paths(root, paths) if root.is_dir() else set()
+    link_targets: dict[str, list[str]] = {}
+    for item in files:
+        targets: list[str] = []
+        if item.mode == SYMLINK_MODE and item.content is not None:
+            targets.append(_resolve_exported_symlink(item.relative_path, item.content))
+        if item.base.kind is ObjectKind.SYMLINK and item.original is not None:
+            with suppress(LlmCoordError):
+                targets.append(
+                    _resolve_exported_symlink(item.relative_path, item.original)
+                )
+        if targets:
+            link_targets[item.relative_path] = targets
+            paths.extend(targets)
+    directory_paths = [
+        item.relative_path
+        for item in files
+        if item.mode == "040000" or item.base.kind is ObjectKind.DIRECTORY_MARKER
+    ]
+    excluded = excluded_paths(policy_root, paths, directory_paths=directory_paths)
+    screen_roots = (root,) if policy_root == root else (root, policy_root)
     for item in files:
         if item.relative_path in excluded or runtime_path_matches(
             item.relative_path, runtime
@@ -203,14 +253,20 @@ def check_export_privacy(
             raise _unsafe(
                 "runtime or excluded source cannot be exported", item.relative_path
             )
+        for target_path in link_targets.get(item.relative_path, ()):
+            if target_path in excluded or runtime_path_matches(target_path, runtime):
+                raise _unsafe(
+                    "runtime or excluded source cannot be exported", item.relative_path
+                )
         for body in (item.original, item.content):
             if body is not None:
-                try:
-                    ensure_safe_source(root, body)
-                except LlmCoordError:
-                    raise _unsafe(
-                        "screened source cannot be exported", item.relative_path
-                    ) from None
+                for screen_root in screen_roots:
+                    try:
+                        ensure_safe_source(screen_root, body)
+                    except LlmCoordError:
+                        raise _unsafe(
+                            "screened source cannot be exported", item.relative_path
+                        ) from None
 
 
 class SourceExporter:
@@ -422,7 +478,7 @@ class SourceExporter:
                 for row in connection.execute(
                     "SELECT content_hash FROM knowledge_external_versions WHERE "
                     "checkout_id=? AND relative_path=? AND "
-                    "json_extract(identity_json,'$.digest')=? "
+                    "json_extract(identity_json,'$[2]')=? "
                     "AND content_hash IS NOT NULL LIMIT 1",
                     (checkout_id, path, digest),
                 )
@@ -445,13 +501,20 @@ class SourceExporter:
                 body = load_candidate_content(self.candidate_dir, candidate_hash)
                 if matches(body):
                     return body
+        live_root = root
+        if not live_root.is_dir():
+            checkout = self.store.get_checkout(checkout_id)
+            if checkout is not None:
+                live_root = Path(checkout.canonical_path)
         with suppress(OSError, ValueError):
-            identity, observed_body = read_identified_path(candidate_target(root, path))
+            identity, observed_body = read_identified_path(
+                candidate_target(live_root, path)
+            )
             if identity.kind == kind and matches(observed_body):
                 return observed_body
-        with suppress(OSError, ValueError):
+        with suppress(OSError, ValueError, _BudgetExceeded):
             code, body = _bounded_git(
-                root,
+                live_root,
                 ["cat-file", "blob", "HEAD:" + path],
                 deadline=time.monotonic() + 30,
                 limit=size if size is not None else MAX_SHARED_TEXT_BYTES,
@@ -460,7 +523,7 @@ class SourceExporter:
                 return body
         if extra_commit is not None:
             commit_repo, commit_oid = extra_commit
-            with suppress(OSError, ValueError):
+            with suppress(OSError, ValueError, _BudgetExceeded):
                 code, body = _bounded_git(
                     commit_repo,
                     ["cat-file", "blob", f"{commit_oid}:{path}"],
@@ -607,18 +670,30 @@ class SourceExporter:
         extra_commit: tuple[Path, str] | None = None,
     ) -> tuple[tuple[BatchFile, ...], list[dict[str, object]], tuple[str, ...]]:
         runtime = source.runtime_paths
+        checkout = self.store.get_checkout(source.checkout_id)
+        fallback_root = Path(checkout.canonical_path) if checkout is not None else None
         workspace = self.store.get_workspace(source.workspace_id)
-        if (
-            self.isolated is not None
-            and workspace is not None
-            and workspace.mode == "isolated"
-        ):
-            state = self.isolated.validate(
-                workspace.workspace_id, source_manifest=False
-            )
-            runtime = tuple(sorted(set(runtime) | set(state.runtime_paths)))
+        if workspace is not None and workspace.mode == "isolated":
+            if workspace.state == "active":
+                if self.isolated is not None:
+                    state = self.isolated.validate(
+                        workspace.workspace_id, source_manifest=False
+                    )
+                    runtime = tuple(sorted(set(runtime) | set(state.runtime_paths)))
+            elif workspace.state == "retired":
+                with self.store.connection() as connection:
+                    iso_row = connection.execute(
+                        "SELECT runtime_paths_json FROM isolated_workspaces "
+                        "WHERE workspace_id=?",
+                        (workspace.workspace_id,),
+                    ).fetchone()
+                if iso_row is None:
+                    raise _unsafe("source export workspace binding is unavailable")
+                runtime = tuple(sorted(set(runtime) | set(json.loads(str(iso_row[0])))))
+            else:
+                raise _unsafe("source export workspace binding is unavailable")
         files = self._load(source, extra_commit=extra_commit)
-        check_export_privacy(source.root, files, runtime)
+        check_export_privacy(source.root, files, runtime, fallback_root=fallback_root)
         manifest = export_manifest(files)
         return files, manifest, runtime
 
@@ -839,6 +914,7 @@ class SourceExporter:
                     Path(row["source_root"]),
                     files,
                     tuple(json.loads(row["runtime_paths_json"])),
+                    fallback_root=root,
                 )
                 if row["state"] == "requested":
                     if strategy == "patch":

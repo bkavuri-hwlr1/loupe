@@ -18,6 +18,7 @@ web fetch policy; their approvals go through the parent task.
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 import uuid
@@ -25,7 +26,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TypeVar
 
-from llm_cli.agent.source_policy import contains_secret_material
+from llm_cli.agent.source_policy import (
+    contains_secret_material,
+    contains_unsafe_source,
+)
 from llm_cli.agent.tools import (
     READ_ONLY_TOOLS,
     TaskCancelled,
@@ -241,7 +245,7 @@ class Explorer:
                 place = _visited(call.name, call.arguments)
                 if not is_error and place and place not in progress.visited:
                     progress.visited.append(place)
-                if contains_secret_material(content):
+                if contains_unsafe_source(parent.worktree, content):
                     content = (
                         "The tool output contained recognized secret material "
                         "and was withheld."
@@ -254,11 +258,25 @@ class Explorer:
         report = turn.text.strip()
         if not report:
             return "", "incomplete", "it returned no report"
-        if contains_secret_material(report):
+        if contains_unsafe_source(parent.worktree, report):
             return "", "failed", "its report contained recognized secret material"
         if turn.stop_reason != "end_turn":
             return report, "incomplete", "its report was cut off"
         return report, "completed", None
+
+    def _wait(self, seconds: float, view: ToolBroker) -> None:
+        if self._sleep is not time.sleep:
+            view.check_cancelled()
+            self._sleep(seconds)
+            view.check_cancelled()
+            return
+        slices = max(1, math.ceil(seconds / 0.5))
+        for _ in range(slices):
+            view.check_cancelled()
+            if self._deadline is not None and self._clock() >= self._deadline:
+                raise _OutOfTime
+            self._sleep(seconds / slices)
+        view.check_cancelled()
 
     def _send(
         self,
@@ -269,6 +287,7 @@ class Explorer:
     ) -> ModelTurn:
         # A failed turn leaves the session's history as it was, so the same
         # payload can be sent again.
+        allow_retries = bool(getattr(self._provider, "allows_automatic_retries", True))
         while True:
             view.check_cancelled()
             if self._deadline is not None and self._clock() >= self._deadline:
@@ -276,9 +295,13 @@ class Explorer:
             try:
                 turn = send(payload)
             except LlmCoordError as exc:
-                if progress.retries >= len(_RETRY_DELAYS) or not is_transient(exc):
+                if (
+                    not allow_retries
+                    or progress.retries >= len(_RETRY_DELAYS)
+                    or not is_transient(exc)
+                ):
                     raise
-                self._sleep(_RETRY_DELAYS[progress.retries])
+                self._wait(_RETRY_DELAYS[progress.retries], view)
                 progress.retries += 1
                 continue
             break

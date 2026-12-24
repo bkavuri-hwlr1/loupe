@@ -824,7 +824,11 @@ class IsolatedSynchronizer:
                 relative = parent.as_posix()
                 if relative == "." or relative in created:
                     continue
-                if relative in baseline and relative not in removed:
+                if (
+                    relative in baseline
+                    and relative not in removed
+                    and (Path(state["canonical_path"]) / relative).is_dir()
+                ):
                     continue
                 directories.append(_CatchUp(relative, None, None, directory=True))
                 created.add(relative)

@@ -7,6 +7,7 @@ error instead of an ImportError from somewhere deep in the execution path.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from enum import Enum
 from typing import Any
@@ -118,11 +119,15 @@ class AnthropicProvider:
             # Resolve the profile file at task start, including logins made
             # after the daemon started. Preserve the SDK's native auth fallback.
             credential = load_api_key(self._paths, self.name)
-            self._client = (
-                anthropic.Anthropic(api_key=credential)
-                if credential is not None
-                else anthropic.Anthropic()
-            )
+            if credential is not None:
+                extra: dict[str, Any] = (
+                    {"auth_token": None}
+                    if os.environ.get("ANTHROPIC_AUTH_TOKEN")
+                    else {}
+                )
+                self._client = anthropic.Anthropic(api_key=credential, **extra)
+            else:
+                self._client = anthropic.Anthropic()
         return self._client
 
     def capped_effort(self, ceiling: str) -> str | None:
@@ -153,6 +158,66 @@ class AnthropicProvider:
             tools=tools,
             state=state,
         )
+
+
+def _historical_tool_stubs(
+    configured_tools: list[Mapping[str, object]],
+    messages: Sequence[Mapping[str, Any]],
+    tool_choice: Mapping[str, object] | None,
+) -> tuple[list[Mapping[str, object]], Mapping[str, object] | None]:
+    """Keep Anthropic tool-bearing histories valid on tools-disabled turns."""
+
+    used_names: list[str] = []
+    seen: set[str] = set()
+    has_tool_blocks = False
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, Mapping):
+                continue
+            kind = block.get("type")
+            if kind == "tool_use":
+                has_tool_blocks = True
+                name = block.get("name")
+                if isinstance(name, str) and name and name not in seen:
+                    seen.add(name)
+                    used_names.append(name)
+            elif kind == "tool_result":
+                has_tool_blocks = True
+    if not has_tool_blocks:
+        return list(configured_tools), tool_choice
+
+    tools_disabled = not configured_tools or (
+        tool_choice is not None and tool_choice.get("type") == "none"
+    )
+    if not tools_disabled:
+        return list(configured_tools), tool_choice
+
+    existing = {
+        str(tool.get("name"))
+        for tool in configured_tools
+        if isinstance(tool, Mapping) and isinstance(tool.get("name"), str)
+    }
+    tools = list(configured_tools)
+    names_to_stub = [name for name in used_names if name not in existing]
+    if not tools and not names_to_stub:
+        names_to_stub = ["_historical_tool"]
+    for name in names_to_stub:
+        tools.append(
+            {
+                "name": name,
+                "description": "Historical tool from an earlier turn.",
+                "input_schema": {"type": "object", "properties": {}},
+            }
+        )
+    effective_choice = (
+        {"type": "none"}
+        if not configured_tools and tool_choice is None
+        else tool_choice
+    )
+    return tools, effective_choice
 
 
 class AnthropicSession:
@@ -251,16 +316,20 @@ class AnthropicSession:
         messages: list[dict[str, Any]] | None = None,
         tool_choice: Mapping[str, object] | None = None,
     ) -> dict[str, Any]:
+        sent_messages = self._messages if messages is None else messages
+        tools, effective_choice = _historical_tool_stubs(
+            self._tools, sent_messages, tool_choice
+        )
         arguments: dict[str, Any] = {
             "model": self._model,
             "max_tokens": self._max_tokens,
             "system": self._system,
-            "messages": self._messages if messages is None else messages,
-            "tools": self._tools,
+            "messages": sent_messages,
+            "tools": tools,
             "cache_control": dict(_CACHE_CONTROL),
         }
-        if tool_choice is not None:
-            arguments["tool_choice"] = dict(tool_choice)
+        if effective_choice is not None:
+            arguments["tool_choice"] = dict(effective_choice)
         if self._adaptive_thinking:
             arguments["thinking"] = {"type": "adaptive"}
         if self._effort is not None:

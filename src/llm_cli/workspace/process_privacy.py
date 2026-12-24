@@ -279,16 +279,24 @@ def scrub_source_copies(
     removed: set[str] = set()
     count, total = 0, 0
     deadline = time.monotonic() + 5
+    from llm_cli.workspace.identity import IdentityError
+
     for directory, directories, files in os.walk(root, followlinks=False):
         base = Path(directory)
         for name in list(directories):
-            if name in {".git", ".loupe", ".llm-coord", ".codex", ".agents"}:
+            if name.casefold() in {
+                ".git",
+                ".loupe",
+                ".llm-coord",
+                ".codex",
+                ".agents",
+            }:
                 directories.remove(name)
             elif (base / name).is_symlink():
                 directories.remove(name)
                 files.append(name)
         for name in files:
-            if name == ".git":
+            if name.casefold() == ".git":
                 continue
             count += 1
             if count > max_paths:
@@ -308,7 +316,12 @@ def scrub_source_copies(
                 if total > 1024**3:
                     raise _error()
                 continue
-            identity, body = read_candidate_path(target, max_bytes=256 * 1024 * 1024)
+            try:
+                identity, body = read_candidate_path(
+                    target, max_bytes=256 * 1024 * 1024
+                )
+            except IdentityError:
+                continue
             total += len(body or b"")
             if total > 1024**3:
                 raise _error()

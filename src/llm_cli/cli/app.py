@@ -1750,6 +1750,7 @@ def _watch_session(
     """Follow a checkout stream and acknowledge the exact delivered suffix."""
 
     cursor = after
+    last_acked = after
     try:
         for event in client.stream("session.attach", {**authenticated, "after": after}):
             sequence = event.get("sequence")
@@ -1765,11 +1766,15 @@ def _watch_session(
                 if line is not None:
                     print(line)
             sys.stdout.flush()
+            if cursor - last_acked >= 32:
+                with suppress(LlmCoordError):
+                    client.call("session.ack", {**authenticated, "sequence": cursor})
+                    last_acked = cursor
     except KeyboardInterrupt:
         if not as_json:
             print("  (detached; the session remains active)")
     finally:
-        if cursor > after:
+        if cursor > last_acked:
             with suppress(LlmCoordError):
                 client.call("session.ack", {**authenticated, "sequence": cursor})
     return _RENDERED

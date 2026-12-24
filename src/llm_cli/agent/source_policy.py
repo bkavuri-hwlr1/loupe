@@ -313,6 +313,7 @@ def excluded_paths(
     root: Path,
     relative_paths: list[str],
     *,
+    directory_paths: Iterable[str] = (),
     remaining: Callable[[], float] | None = None,
 ) -> set[str]:
     remaining = _combined_remaining(remaining)
@@ -320,8 +321,9 @@ def excluded_paths(
         remaining()
     if not relative_paths:
         return set()
+    dir_set = set(directory_paths)
     known = _known_exclusions.get()
-    if known is not None and known[0] == root:
+    if known is not None and known[0] == root and not dir_set:
         answers = known[1]
         if all(path in answers for path in relative_paths):
             return {
@@ -335,13 +337,19 @@ def excluded_paths(
         if _private_path(path) or runtime_path(root, path)
     }
     for start in range(0, len(relative_paths), _CHECK_BATCH):
+        paths = relative_paths[start : start + _CHECK_BATCH]
+        queries = [
+            path + "/" if path in dir_set or (root / path).is_dir() else path
+            for path in paths
+        ]
+        matches = _ignored(
+            root,
+            queries,
+            options=[],
+            remaining=remaining,
+        )
         excluded.update(
-            _ignored(
-                root,
-                relative_paths[start : start + _CHECK_BATCH],
-                options=[],
-                remaining=remaining,
-            )
+            path for path, query in zip(paths, queries, strict=True) if query in matches
         )
     user_excludes = _scoped_user_excludes_file(root, remaining)
     if not user_excludes:
@@ -350,6 +358,8 @@ def excluded_paths(
     if not user_path.is_absolute():
         user_path = root / user_path
     if not user_path.exists():
+        return excluded
+    if user_path.is_char_device():
         return excluded
     if not user_path.is_file():
         raise LlmCoordError(
@@ -360,7 +370,10 @@ def excluded_paths(
     empty = _empty_repository(remaining)
     for start in range(0, len(relative_paths), _CHECK_BATCH):
         paths = relative_paths[start : start + _CHECK_BATCH]
-        queries = [path + "/" if (root / path).is_dir() else path for path in paths]
+        queries = [
+            path + "/" if path in dir_set or (root / path).is_dir() else path
+            for path in paths
+        ]
         matches = _ignored(
             empty,
             queries,
@@ -385,7 +398,7 @@ _source_private_blocked: set[Path] = set()
 def register_source_private_values(
     root: Path, values: tuple[str, ...], *, public_values: tuple[str, ...] = ()
 ) -> None:
-    key = root.absolute()
+    key = root.resolve()
     with _source_private_lock:
         current = _source_private_values.get(key, ())
         merged = tuple(
@@ -413,29 +426,31 @@ def register_source_private_values(
 
 def cached_source_private_values(root: Path) -> tuple[str, ...]:
     """Return the retained private union without filesystem or database work."""
+    key = root.resolve()
     with _source_private_lock:
-        if root.absolute() in _source_private_blocked:
+        if key in _source_private_blocked:
             raise LlmCoordError(
                 ErrorCode.REPOSITORY_UNSAFE, "private source protection needs recovery"
             )
-        return _source_private_values.get(root.absolute(), ())
+        return _source_private_values.get(key, ())
 
 
 def block_source_private_values(root: Path) -> None:
+    key = root.resolve()
     with _source_private_lock:
-        key = root.absolute()
         _source_private_blocked.add(key)
         _source_private_epochs[key] = _source_private_epochs.get(key, 0) + 1
 
 
 def source_private_epoch(root: Path) -> int:
+    key = root.resolve()
     with _source_private_lock:
-        return _source_private_epochs.get(root.absolute(), 0)
+        return _source_private_epochs.get(key, 0)
 
 
 def forget_source_private_values(root: Path) -> None:
+    key = root.resolve()
     with _source_private_lock:
-        key = root.absolute()
         _source_private_blocked.discard(key)
         _source_private_values.pop(key, None)
         _source_protected_values.pop(key, None)
@@ -443,18 +458,20 @@ def forget_source_private_values(root: Path) -> None:
 
 
 def has_private_source_values(root: Path) -> bool:
+    key = root.resolve()
     with _source_private_lock:
         return (
-            bool(_source_protected_values.get(root.absolute(), ()))
-            or root.absolute() in _source_private_blocked
+            bool(_source_protected_values.get(key, ()))
+            or key in _source_private_blocked
         )
 
 
 def contains_private_source(root: Path, content: str | bytes) -> bool:
+    key = root.resolve()
     with _source_private_lock:
-        if root.absolute() in _source_private_blocked:
+        if key in _source_private_blocked:
             return bool(content)
-        values = _source_protected_values.get(root.absolute(), ())
+        values = _source_protected_values.get(key, ())
     if not values:
         return False
     # Match the supervisor's replacement decoder as well as ordinary UTF-8,

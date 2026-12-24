@@ -209,8 +209,7 @@ def _python(path: str, text: str, file_node: Node) -> Parsed:
 
 _TOKEN = re.compile(
     r"(?P<space>\s+)|(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)"
-    r"|(?P<string>'(?:\\[^\r\n]|[^'\\\r\n])*'|\"(?:\\[^\r\n]|[^\"\\\r\n])*\")"
-    r"|(?P<template>`(?:\\[\s\S]|[^`\\])*`)"
+    r"|(?P<string>'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n])*'|\"(?:\\(?:\r\n|[\s\S])|[^\"\\\r\n])*\")"
     r"|(?P<identifier>[$\w]+)"
     r"|(?P<operator>\?\?=|&&=|\|\|=|\*\*=|>>>=|===|!==|>>>|<<=|>>=|=>"
     r"|\+\+|--|\?\?|\|\||&&|\?\.|\*\*|==|!=|<=|>=|<<|>>|[+\-*/%&|^]=)"
@@ -242,6 +241,57 @@ def _regex_end(text: str, position: int) -> int | None:
     return None
 
 
+def _template_end(text: str, position: int) -> int | None:
+    """Skip a JS/TS template literal including nested ${...} expressions."""
+    cursor = position + 1
+    while cursor < len(text):
+        char = text[cursor]
+        if char == "\\":
+            if cursor + 1 >= len(text):
+                return None
+            cursor += 2
+            continue
+        if char == "`":
+            return cursor + 1
+        if text.startswith("${", cursor):
+            cursor += 2
+            depth = 1
+            while cursor < len(text) and depth > 0:
+                if text.startswith("//", cursor):
+                    newline = text.find("\n", cursor + 2)
+                    cursor = len(text) if newline == -1 else newline + 1
+                    continue
+                if text.startswith("/*", cursor):
+                    end_comment = text.find("*/", cursor + 2)
+                    if end_comment == -1:
+                        return None
+                    cursor = end_comment + 2
+                    continue
+                inner = text[cursor]
+                if inner in {"'", '"'}:
+                    match = _TOKEN.match(text, cursor)
+                    if match is None or match.lastgroup != "string":
+                        return None
+                    cursor = match.end()
+                    continue
+                if inner == "`":
+                    nested_end = _template_end(text, cursor)
+                    if nested_end is None:
+                        return None
+                    cursor = nested_end
+                    continue
+                if inner == "{":
+                    depth += 1
+                elif inner == "}":
+                    depth -= 1
+                cursor += 1
+            if depth != 0:
+                return None
+            continue
+        cursor += 1
+    return None
+
+
 def _tokens(text: str) -> list[tuple[str, str, int]]:
     tokens: list[tuple[str, str, int]] = []
     line, position = 1, 0
@@ -267,9 +317,18 @@ def _tokens(text: str) -> list[tuple[str, str, int]]:
         if text.startswith("/*", position) and text.find("*/", position + 2) == -1:
             raise SyntaxError("unterminated comment")
         previous = tokens[-1][1] if tokens else ""
-        if (
+        if text[position] == "`":
+            end = _template_end(text, position)
+            if end is None:
+                raise SyntaxError("unterminated literal")
+            tokens.append(("literal", "", line))
+            line += text[position:end].count("\n")
+            expression_start = False
+            position = end
+        elif (
             text[position] == "/"
             and expression_start
+            and previous != "<"
             and not text.startswith(("//", "/*"), position)
         ):
             end = _regex_end(text, position)
@@ -278,6 +337,7 @@ def _tokens(text: str) -> list[tuple[str, str, int]]:
             # Keep a literal placeholder: a following slash is division, and
             # must not inherit the context before this regex.
             tokens.append(("literal", "", line))
+            line += text[position:end].count("\n")
             expression_start = False
             position = end
         else:
@@ -287,8 +347,6 @@ def _tokens(text: str) -> list[tuple[str, str, int]]:
             if kind == "punct" and value in {"'", '"', "`"}:
                 raise SyntaxError("unterminated literal")
             if kind not in {"space", "comment"}:
-                if kind == "template":
-                    kind, value = "literal", ""
                 if value == "(":
                     property_access = len(tokens) > 1 and tokens[-2][1] in {".", "?."}
                     parens.append(
@@ -312,6 +370,8 @@ def _tokens(text: str) -> list[tuple[str, str, int]]:
                     "?.",
                 }:
                     expression_start = False
+                elif value == "!":
+                    pass
                 else:
                     expression_start = True
                 tokens.append((kind, value, line))

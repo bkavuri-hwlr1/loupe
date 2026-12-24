@@ -7,7 +7,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from llm_cli.agent.source_policy import contains_secret_material, excluded_paths
+from llm_cli.agent.source_policy import (
+    contains_secret_material,
+    contains_unsafe_source,
+    excluded_paths,
+)
 from llm_cli.knowledge.parsers import EDGE_TYPES, PROJECTION_VERSION
 from llm_cli.knowledge.search import current_state, eligible_path
 from llm_cli.knowledge.store import Document, KnowledgeStore
@@ -91,6 +95,10 @@ def neighbors(
         return {"state": "not_built", "nodes": [], "edges": []}
     source_id = str(source["source_id"])
     root = current_root or Path(source["canonical_path"])
+    if contains_unsafe_source(root, node):
+        raise ValueError(
+            "graph node must be nonempty safe text of at most 500 characters"
+        )
     deadline = time.monotonic() + 2
 
     def remaining() -> float:

@@ -901,13 +901,20 @@ class ManagedProcessManager:
                 for key in self._sessions.get(session_id, ())
                 if self._live[key].record["state"] in _ACTIVE_STATES
             ]
-        notices = []
-        for key in ids:
-            try:
-                self.stop(key, session_id)
-            except ProcessLifecycleError as exc:
-                notices.append(str(exc))
-        return notices
+        notices: builtins.list[str] = []
+        completed_cleanly = False
+        try:
+            for key in ids:
+                try:
+                    self.stop(key, session_id)
+                except ProcessLifecycleError as exc:
+                    notices.append(str(exc))
+            completed_cleanly = not notices
+            return notices
+        finally:
+            if not completed_cleanly:
+                with self._lock:
+                    self._closing.discard(session_id)
 
     def stop_all(self) -> builtins.list[str]:
         # Construction may be used for an uninitialized service's code probe.

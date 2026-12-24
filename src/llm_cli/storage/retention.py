@@ -92,21 +92,39 @@ def prune_task_output(
             checkpoint_bytes = 0
             for row in connection.execute(_ELIGIBLE, (cutoff, cutoff)).fetchall():
                 task_id = str(row[0])
+                current_attempt_row = connection.execute(
+                    "SELECT attempt FROM tasks WHERE task_id=?", (task_id,)
+                ).fetchone()
+                current_attempt = (
+                    int(current_attempt_row[0]) if current_attempt_row else 1
+                )
                 checkpoints = connection.execute(
                     "SELECT e.execution_id,c.checkpoint_json,e.state,"
-                    "e.execution_contract FROM all_task_executions e "
+                    "e.execution_contract,e.driver,e.task_attempt "
+                    "FROM all_task_executions e "
                     "LEFT JOIN all_execution_checkpoints c "
                     "ON c.execution_id=e.execution_id WHERE e.task_id=?",
                     (task_id,),
                 ).fetchall()
                 if any(
-                    raw is None or contract not in {"legacy", "workspace_v1"}
-                    for _, raw, _, contract in checkpoints
+                    contract not in {"legacy", "workspace_v1"}
+                    or (
+                        raw is None
+                        and (
+                            str(state) not in {"published", "failed", "cleaned"}
+                            or (
+                                str(driver) != "fixture_write"
+                                and int(attempt) >= current_attempt
+                            )
+                        )
+                    )
+                    for _, raw, state, contract, driver, attempt in checkpoints
                 ):
                     continue
                 parsed = [
                     (str(execution_id), str(raw), str(state), str(contract))
-                    for execution_id, raw, state, contract in checkpoints
+                    for execution_id, raw, state, contract, _, _ in checkpoints
+                    if raw is not None
                 ]
                 settled = [_settled(raw, state) for _, raw, state, _ in parsed]
                 if any(checkpoint is None for checkpoint in settled):

@@ -290,6 +290,7 @@ class DaemonService:
             self.isolated_workspaces,
             self.shared_runner.isolated_sync,
             self.workspace_batches,
+            coordinator=self.coordinator,
         )
         self.workspace_switches.worker_busy = self._workspace_switch_worker_busy
         self.workspace_switches.workflow = self.shared_runner.workflow
@@ -407,6 +408,7 @@ class DaemonService:
         self._questions: dict[str, _PendingQuestion] = {}
         self._questions_lock = threading.Lock()
         self._session_recovery_done = False
+        self._draining = False
         self._check_cleanup_ready_at = time.monotonic() + 5
 
     def initialize(self) -> None:
@@ -419,10 +421,10 @@ class DaemonService:
                 enabled=self.settings.isolated_rebuild_cache,
             )
         self.store.initialize()
-        # Old groups are fenced/stopped before any private source or runtime
-        # recovery and before ordinary snapshot cleanup can remove inputs.
-        self.managed_process_recovery = self.managed_processes.recover()
         if not self._session_recovery_done:
+            # Old groups are fenced/stopped before any private source or runtime
+            # recovery and before ordinary snapshot cleanup can remove inputs.
+            self.managed_process_recovery = self.managed_processes.recover()
             self.store.disconnect_active_sessions()
             with self.store.connection() as connection:
                 connection.execute(
@@ -432,22 +434,25 @@ class DaemonService:
             # left by an earlier boot can still be in use.
             cleanup_command_snapshots(self.paths.data_dir / "command-snapshots")
             self._session_recovery_done = True
-        self._recover_shared_workspace_publications()
-        self.isolated_workspaces.recover()
-        self.workspace_switches.recover()
-        self.knowledge.initialize()
-        self._start_knowledge_worker()
-        # Nothing is served until every execution left behind by an earlier
-        # boot has an outcome, so no session can observe a task that looks
-        # runnable while a dead worker's reservation still blocks it.
-        shared_recovery = self._recover_shared_executions()
-        legacy_recovery = self.reconciler.reconcile()
-        self.workflow.reconcile()
-        self.isolated_workspaces.cleanup_closed()
-        self.startup_recovery = RecoveryReport(
-            boot_id=self.boot_id,
-            outcomes=shared_recovery + legacy_recovery.outcomes,
-        )
+            self._recover_shared_workspace_publications()
+            self.isolated_workspaces.recover()
+            self.workspace_switches.recover()
+            self.knowledge.initialize()
+            self._start_knowledge_worker()
+            # Nothing is served until every execution left behind by an earlier
+            # boot has an outcome, so no session can observe a task that looks
+            # runnable while a dead worker's reservation still blocks it.
+            shared_recovery = self._recover_shared_executions()
+            legacy_recovery = self.reconciler.reconcile()
+            self.workflow.reconcile()
+            self.isolated_workspaces.cleanup_closed()
+            self.startup_recovery = RecoveryReport(
+                boot_id=self.boot_id,
+                outcomes=shared_recovery + legacy_recovery.outcomes,
+            )
+        else:
+            self.knowledge.initialize()
+            self._start_knowledge_worker()
         self._schedule_ready_launches()
         self._start_ownership_idle_worker()
 
@@ -525,6 +530,11 @@ class DaemonService:
         the same durable records the thread was writing.
         """
 
+        self._draining = True
+        with self._questions_lock:
+            questions = tuple(self._questions.values())
+        for question in questions:
+            question.ready.set()
         pending = dict(self._background_tasks)
         if not pending:
             return ()
@@ -657,30 +667,44 @@ class DaemonService:
                 task.cancel()
             if stopping in done:
                 break
-            if woken in done:
-                # A watcher only schedules a scan; the scanner decides.
-                await self._watched_changes()
-            # Constant file churn must not starve periodic reconciliation.
-            if time.monotonic() >= deadline:
-                async with self._authority_lock:
-                    await asyncio.to_thread(self.coordinator.reconcile_expired)
-                    await asyncio.to_thread(self.workflow.reconcile)
-                    await asyncio.to_thread(self.isolated_workspaces.cleanup_closed)
-                    if time.monotonic() >= self._check_cleanup_ready_at:
-                        from llm_cli.execution.checks import cleanup_interrupted_checks
+            try:
+                if woken in done:
+                    # A watcher only schedules a scan; the scanner decides.
+                    await self._watched_changes()
+                # Constant file churn must not starve periodic reconciliation.
+                if time.monotonic() >= deadline:
+                    async with self._authority_lock:
+                        await asyncio.to_thread(self.coordinator.reconcile_expired)
+                        await asyncio.to_thread(self.workflow.reconcile)
+                        await asyncio.to_thread(self.isolated_workspaces.cleanup_closed)
+                        if time.monotonic() >= self._check_cleanup_ready_at:
+                            from llm_cli.execution.checks import (
+                                cleanup_interrupted_checks,
+                            )
 
-                        await asyncio.to_thread(
-                            cleanup_interrupted_checks,
-                            self.store,
-                            self.paths.data_dir / "check-worktrees",
-                        )
-                    self._schedule_ready_launches()
-                if time.monotonic() >= self._next_external_scan_at:
-                    await asyncio.to_thread(self._scan_external_changes)
-                    self._next_external_scan_at = time.monotonic() + 2.0
-                self.physical_authority.release_idle()
-                if self.watchers.enabled:
-                    await asyncio.to_thread(self._retain_watchers)
+                            await asyncio.to_thread(
+                                cleanup_interrupted_checks,
+                                self.store,
+                                self.paths.data_dir / "check-worktrees",
+                            )
+                        self._schedule_ready_launches()
+                    if time.monotonic() >= self._next_external_scan_at:
+                        await asyncio.to_thread(self._scan_external_changes)
+                        self._next_external_scan_at = time.monotonic() + 2.0
+                    self.physical_authority.release_idle()
+                    if self.watchers.enabled:
+                        await asyncio.to_thread(self._retain_watchers)
+                    deadline = time.monotonic() + interval
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                from llm_cli.observability.logging import JsonLogger
+
+                with suppress(OSError, LlmCoordError):
+                    JsonLogger(self.paths.log_file).write(
+                        "reconcile.error",
+                        error_type=type(exc).__name__,
+                    )
                 deadline = time.monotonic() + interval
 
     def _scan_external_changes(self) -> None:
@@ -1355,7 +1379,7 @@ class DaemonService:
                     self.workflow.apply,
                     task_id,
                     undo=method == "task.undo",
-                    allow_unverified=bool(params.get("allow_unverified", False)),
+                    allow_unverified=_boolean(params, "allow_unverified", False),
                     environment=(
                         (lambda: environment) if environment is not None else None
                     ),
@@ -1917,7 +1941,7 @@ class DaemonService:
         if (
             self.settings.agent_command_environment != "session"
             or "command_environment" not in params
-            or params.get("allow_unverified", False)
+            or _boolean(params, "allow_unverified", False)
         ):
             return None
         task = self.store.get_task(task_id)
@@ -2583,6 +2607,8 @@ class DaemonService:
             not isinstance(value, str) for value in fixture_values
         ):
             raise ValueError("fixture_writes must be a list of PATH=CONTENT strings")
+        if fixture_values:
+            parse_fixture_writes(fixture_values)
         scopes = params.get("scopes")
         if not isinstance(scopes, list) or any(not isinstance(x, str) for x in scopes):
             raise ValueError("scopes must be a list of strings")
@@ -2597,12 +2623,26 @@ class DaemonService:
             canonical_path=str(info.worktree.resolve()),
             git_common_dir=str(info.common_git_dir.resolve()),
         )
+        normalize_scopes(
+            scopes,
+            case_insensitive_filesystem=requested_checkout.path_case_insensitive,
+        )
         regime = self.physical_authority.regime(Path(requested_checkout.canonical_path))
         if regime["regime"] == "transition":
             raise LlmCoordError(
                 ErrorCode.CUTOVER_BLOCKED, "checkout conversion is awaiting recovery"
             )
         claim_free = regime["regime"] == "workspace"
+        if "mode" in params and session_id is None:
+            requested_mode = validate_agent_mode(params["mode"])
+            if not claim_free:
+                raise ValueError("agent modes require a shared session")
+            if requested_mode != "auto":
+                raise LlmCoordError(
+                    ErrorCode.CONFIG_INVALID,
+                    "task mode does not match the session's current mode",
+                    {"agent_mode": "auto"},
+                )
         one_shot = False
         exclusive_requested = (
             params.get("exclusive") is True
@@ -3261,6 +3301,13 @@ class DaemonService:
         with self._questions_lock:
             if self._questions.get(task_id) is pending:
                 self._questions.pop(task_id)
+        workflow = self.workflow.get(task_id)
+        if (
+            (workflow and workflow["stop_requested"])
+            or self.shutdown.is_set()
+            or self._draining
+        ):
+            raise TaskCancelled("task stopped while waiting for an answer")
         if not answered:
             with suppress(sqlite3.Error, KeyError, ValueError):
                 self.store.record_task_event(
@@ -3373,6 +3420,18 @@ class DaemonService:
                             event_type="execution.awaiting_session_environment",
                             payload={"state": "awaiting_session_environment"},
                         )
+                    continue
+            if execution is None and task.session_id is not None:
+                closed_session = self.store.get_session(task.session_id)
+                if closed_session is not None and closed_session.state == "closed":
+                    self._fail_unstarted_launch(
+                        task,
+                        claim,
+                        LlmCoordError(
+                            ErrorCode.SESSION_AUTH_REQUIRED,
+                            "session closed before launch",
+                        ),
+                    )
                     continue
             self._environment_waiters.discard(task.task_id)
             try:
@@ -4111,6 +4170,11 @@ class DaemonService:
             checkout = self.store.get_checkout(session.checkout_id)
             if checkout is None:
                 raise KeyError("checkout")
+            compact_root = Path(checkout.canonical_path)
+            if session.workspace_mode == "isolated" and session.workspace_id:
+                workspace = self.store.get_workspace(session.workspace_id)
+                if workspace is not None and Path(workspace.canonical_path).is_dir():
+                    compact_root = Path(workspace.canonical_path)
             harness = CodingAgentHarness(
                 self.providers.create(
                     session.provider, session.model, effort=session.effort
@@ -4120,7 +4184,7 @@ class DaemonService:
         updated, before, after = await asyncio.to_thread(
             harness.compact_conversation,
             conversation,
-            worktree=Path(checkout.canonical_path),
+            worktree=compact_root,
         )
         async with self._authority_lock:
             current = self.store.get_session(session.session_id)
@@ -4621,6 +4685,13 @@ def _bounded_integer(
     value = _non_negative_integer(params, key, default)
     if not minimum <= value <= maximum:
         raise ValueError(f"{key} must be between {minimum} and {maximum}")
+    return value
+
+
+def _boolean(params: dict[str, Any], key: str, default: bool = False) -> bool:
+    value = params.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean")
     return value
 
 

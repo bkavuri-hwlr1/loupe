@@ -458,10 +458,23 @@ class TaskWorkflow:
                     f"Symlink {f.relative_path}: {f.original!r} -> {f.content!r}\n"
                 )
                 continue
+            try:
+                before_lines = (
+                    (f.original or b"").decode("utf-8").splitlines(keepends=True)
+                )
+                after_lines = (
+                    (f.content or b"").decode("utf-8").splitlines(keepends=True)
+                )
+            except UnicodeDecodeError:
+                sections.append(
+                    f"Binary change {f.relative_path}: {len(f.original or b'')} -> "
+                    f"{len(f.content or b'')} bytes\n"
+                )
+                continue
             sections.extend(
                 difflib.unified_diff(
-                    (f.original or b"").decode().splitlines(keepends=True),
-                    (f.content or b"").decode().splitlines(keepends=True),
+                    before_lines,
+                    after_lines,
                     fromfile="/dev/null" if f.base.absent else "a/" + f.relative_path,
                     tofile="/dev/null" if f.content is None else "b/" + f.relative_path,
                 )

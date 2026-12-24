@@ -100,8 +100,8 @@ class RepositoryCoordinator:
 
         if scheduling_mode not in {"exclusive", "optimistic"}:
             raise ValueError("claim scheduling mode must be exclusive or optimistic")
-        timestamp = self.store._now(now)
         with self._transaction() as connection:
+            timestamp = self.store._now(now)
             task = self._task_row(connection, task_id)
             repo_key = str(task["repo_key"])
             binding = self._legacy_claim_binding(
@@ -289,8 +289,8 @@ class RepositoryCoordinator:
         attempt: int,
         now: int | None = None,
     ) -> ClaimRecord:
-        timestamp = self.store._now(now)
         with self._transaction() as connection:
+            timestamp = self.store._now(now)
             row = self._claim_row(connection, claim_id)
             repo_key = str(row["repo_key"])
             effective_now = self._effective_now(connection, repo_key, timestamp)
@@ -326,8 +326,8 @@ class RepositoryCoordinator:
         attempt: int,
         now: int | None = None,
     ) -> ClaimRecord:
-        timestamp = self.store._now(now)
         with self._transaction() as connection:
+            timestamp = self.store._now(now)
             row = self._claim_row(connection, claim_id)
             repo_key = str(row["repo_key"])
             effective_now = self._effective_now(connection, repo_key, timestamp)
@@ -500,8 +500,8 @@ class RepositoryCoordinator:
             raise PublicationError("patch hash must be a lowercase SHA-256 digest")
         if not result_tree_id:
             raise PublicationError("result tree ID must not be empty")
-        timestamp = self.store._now(now)
         with self._transaction() as connection:
+            timestamp = self.store._now(now)
             stopped = connection.execute(
                 (
                     "SELECT stop_requested FROM task_workflows WHERE task_id"
@@ -1389,7 +1389,9 @@ class RepositoryCoordinator:
                             finished_at = ?, updated_at = ? WHERE execution_id = ?""",
                         (
                             terminal,
-                            failure_code or "DAEMON_INTERRUPTED",
+                            None
+                            if terminal == "published"
+                            else (failure_code or "DAEMON_INTERRUPTED"),
                             timestamp,
                             timestamp,
                             execution_id,
