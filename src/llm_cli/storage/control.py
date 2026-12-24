@@ -207,8 +207,10 @@ class ControlStore:
             connection.close()
 
     def initialize(self) -> int:
+        from llm_cli.paths import validate_owned_sqlite_paths
         from llm_cli.workspace.external_reads import initialize_read_registry
 
+        validate_owned_sqlite_paths(self.path)
         with self.connection() as connection:
             version = apply_migrations(connection)
             self._external_reads = initialize_read_registry(self, connection)
@@ -467,6 +469,17 @@ class ControlStore:
             ).fetchone()
             if live is not None:
                 raise ValueError("cannot advance an attempt while a claim is live")
+            live_workspace = connection.execute(
+                """
+                SELECT 1 FROM workspace_executions
+                WHERE task_id = ? AND state NOT IN ('published', 'failed') LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+            if live_workspace is not None:
+                raise ValueError(
+                    "cannot advance an attempt while a workspace execution is live"
+                )
             connection.execute(
                 """
                 UPDATE tasks SET
@@ -1381,6 +1394,8 @@ class ControlStore:
                     or existing["effort"] != effort
                     or str(existing["workspace_id"]) != workspace_id
                     or str(existing["workspace_mode"]) != workspace_mode
+                    or str(existing["agent_mode"]) != agent_mode
+                    or str(existing["state"]) == "closed"
                 ):
                     raise ValueError("session ID is already bound to another session")
                 cursor = connection.execute(
@@ -1622,6 +1637,15 @@ class ControlStore:
                     caused_by_session_id=session_id,
                     payload={"session_id": session_id},
                     now=timestamp,
+                )
+                connection.execute(
+                    """
+                    UPDATE session_cursors SET
+                        last_delivered_sequence = MAX(last_delivered_sequence, ?),
+                        updated_at = ?
+                    WHERE session_id = ? AND checkout_id = ?
+                    """,
+                    (event.sequence, timestamp, session_id, row["checkout_id"]),
                 )
             updated = connection.execute(
                 "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
@@ -3248,7 +3272,9 @@ class ControlStore:
                     patch_hash,
                     summary,
                     tool_calls,
-                    json.dumps(dict(usage), sort_keys=True) if usage else None,
+                    json.dumps(dict(usage), sort_keys=True)
+                    if usage is not None
+                    else None,
                     failure_code,
                     state,
                     timestamp,

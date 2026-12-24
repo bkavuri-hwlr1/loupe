@@ -54,22 +54,46 @@ class KnowledgeIndex:
         )
         self.enabled = enabled
         self.error: str | None = None
+        self._checkout_errors: dict[str, str] = {}
+        self._retry_after: dict[str, tuple[int, float]] = {}
         self.lock = threading.Lock()
         self._last_checkout = ""
         self._policy_paths: dict[str, set[Path]] = {}
         self._policy_signatures: dict[str, tuple[object, ...]] = {}
         outbox.configure(control, enabled=enabled, candidate_dir=candidate_dir)
 
-    def _failed(self, exc: Exception) -> dict[str, Any]:
-        self.error = "optional lexical index unavailable (" + type(exc).__name__ + ")"
-        return {"state": "unavailable", "error": self.error}
+    @staticmethod
+    def _error_text(exc: Exception) -> str:
+        return "optional lexical index unavailable (" + type(exc).__name__ + ")"
+
+    def _failed(
+        self, exc: Exception, *, checkout_id: str | None = None
+    ) -> dict[str, Any]:
+        from llm_cli.errors import ErrorCode
+
+        message = self._error_text(exc)
+        if (
+            checkout_id is None
+            or isinstance(exc, sqlite3.Error)
+            or (isinstance(exc, LlmCoordError) and exc.code == ErrorCode.CONFIG_INVALID)
+        ):
+            self.error = message
+        else:
+            self._checkout_errors[checkout_id] = message
+        return {"state": "unavailable", "error": message}
 
     def record_worker_failure(self, exc: Exception) -> None:
         """Expose optional-worker failures without retaining private error text."""
         self._failed(exc)
 
-    def _job_failed(self, job: str | None, exc: Exception) -> dict[str, Any]:
-        result = self._failed(exc)
+    def _job_failed(
+        self,
+        job: str | None,
+        exc: Exception,
+        *,
+        checkout_id: str | None = None,
+    ) -> dict[str, Any]:
+        result = self._failed(exc, checkout_id=checkout_id)
         if job:
             with suppress(*_ERRORS):
                 self.store.fail_job(job, str(result["error"]))
@@ -83,6 +107,8 @@ class KnowledgeIndex:
         try:
             self.store.initialize()
             self.error = None
+            self._checkout_errors.clear()
+            self._retry_after.clear()
         except _ERRORS as exc:
             self._failed(exc)
         finally:
@@ -107,9 +133,15 @@ class KnowledgeIndex:
                     source for source in sources if source["checkout_id"] == checkout_id
                 ]
             failed = any(
-                source.get("job_state") == "failed" or not source.get("generation")
+                source.get("job_state") == "failed"
+                or not source.get("generation")
+                or source.get("checkout_id") in self._checkout_errors
                 for source in sources
             )
+            if (checkout_id and checkout_id in self._checkout_errors) or (
+                not checkout_id and bool(self._checkout_errors)
+            ):
+                failed = True
             result: dict[str, Any] = {
                 "state": "degraded" if failed else "ready",
                 "enabled": True,
@@ -213,6 +245,8 @@ class KnowledgeIndex:
                 )
                 self._policy_signatures[source_id] = signature
                 self.error = None
+                self._checkout_errors.pop(checkout_id, None)
+                self._retry_after.pop(checkout_id, None)
                 if repaired:
                     result["store_recreated"] = True
                     result["notice"] = (
@@ -221,7 +255,7 @@ class KnowledgeIndex:
                     )
                 return result
             except _ERRORS as exc:
-                return self._job_failed(job_id, exc)
+                return self._job_failed(job_id, exc, checkout_id=checkout_id)
 
     def _repair_store(self) -> bool:
         """Explicit rebuild may discard a damaged, owned, derived store only."""
@@ -283,10 +317,11 @@ class KnowledgeIndex:
             try:
                 if self.store.path.exists():
                     self.store.drop(checkout_id)
-                self.error = None
+                self._checkout_errors.pop(checkout_id, None)
+                self._retry_after.pop(checkout_id, None)
                 return {"state": "dropped", "checkout_id": checkout_id}
             except _ERRORS as exc:
-                return self._failed(exc)
+                return self._failed(exc, checkout_id=checkout_id)
 
     def search_lexical(
         self, checkout_id: str, query: str, *, limit: int = 8, explain: bool = False
@@ -304,7 +339,7 @@ class KnowledgeIndex:
                     self.store, checkout_id, query, limit=limit, explain=explain
                 )
             except _ERRORS as exc:
-                result = self._failed(exc)
+                result = self._failed(exc, checkout_id=checkout_id)
                 result["results"] = []
                 return result
 
@@ -395,86 +430,107 @@ class KnowledgeIndex:
                     raise ValueError("lexical projection exceeded its time budget")
                 return value
 
+            self.error = None
             for subscription in subscriptions:
                 checkout_id = str(subscription["checkout_id"])
                 self._last_checkout = checkout_id
-                source = self.store.source(checkout_id)
-                if source is None or not source["active_generation"]:
-                    # An interrupted first build has no baseline to advance.
-                    # Later intents alone must never become a partial baseline.
+                retry = self._retry_after.get(checkout_id)
+                if retry is not None and time.monotonic() < retry[1]:
                     continue
-                with self.store.connection() as con:
-                    cursor = con.execute(
-                        "SELECT outbox_id FROM projection_cursors WHERE checkout_id=?",
-                        (checkout_id,),
-                    ).fetchone()
-                after = int(cursor[0]) if cursor else 0
-                with self.control.connection() as con:
-                    rows = con.execute(
-                        "SELECT * FROM knowledge_outbox WHERE checkout_id=? AND "
-                        "outbox_id>? "
-                        "ORDER BY outbox_id LIMIT ?",
-                        (checkout_id, after, max(1, min(limit, 32))),
-                    ).fetchall()
-                if not rows:
-                    continue
-                final = rows[-1]
-                job_id = f"outbox:{source['source_id']}:{final['outbox_id']}"
-                root = Path(source["canonical_path"])
-                self.store.start_job(
-                    str(source["source_id"]),
-                    checkout_id,
-                    root,
-                    str(source["base_oid"]),
-                    int(final["event_sequence"]),
-                    job_id,
-                )
-                source_id = str(source["source_id"])
-                batch_links: dict[str, str] = {}
-                receipts = self._receipts(
-                    checkout_id, outbox_rows=rows, batch_links=batch_links
-                )
-                changed_paths = {receipt[1] for receipt in receipts}
-                documents: dict[str, Document] = {}
-                self._apply_receipts(
-                    root,
-                    documents,
-                    receipts,
-                    remaining=remaining,
-                    batch_links=batch_links,
-                )
-                self._filter(root, documents, remaining=remaining)
-                signature = self._policy_signature(
-                    source_id, root, list(changed_paths), remaining
-                )
-                removals = changed_paths - documents.keys()
-                if signature != self._policy_signatures.get(source_id):
-                    # A rule/runtime-policy change may hide unchanged source.
-                    # Load paths only; never reload or re-chunk their contents.
-                    removals.update(
-                        excluded_paths(
-                            root, self.store.paths(source_id), remaining=remaining
-                        )
-                    )
-                updates: dict[str, Document | None] = dict(documents)
-                updates.update((path, None) for path in removals)
-                self.store.update(
-                    source_id=source_id,
-                    checkout_id=checkout_id,
-                    sequence=int(final["event_sequence"]),
-                    outbox_id=int(final["outbox_id"]),
-                    documents=updates,
-                    job_id=job_id,
-                    max_files=MAX_FILES,
-                    max_bytes=MAX_BYTES,
-                    remaining=remaining,
-                )
-                self._policy_signatures[source_id] = signature
                 job_id = None
-                completed += len(rows)
+                try:
+                    source = self.store.source(checkout_id)
+                    if source is None or not source["active_generation"]:
+                        # An interrupted first build has no baseline to advance.
+                        # Later intents alone must never become a partial baseline.
+                        continue
+                    with self.store.connection() as con:
+                        cursor = con.execute(
+                            "SELECT outbox_id FROM projection_cursors "
+                            "WHERE checkout_id=?",
+                            (checkout_id,),
+                        ).fetchone()
+                    after = int(cursor[0]) if cursor else 0
+                    with self.control.connection() as con:
+                        rows = con.execute(
+                            "SELECT * FROM knowledge_outbox WHERE checkout_id=? AND "
+                            "outbox_id>? "
+                            "ORDER BY outbox_id LIMIT ?",
+                            (checkout_id, after, max(1, min(limit, 32))),
+                        ).fetchall()
+                    if not rows:
+                        continue
+                    final = rows[-1]
+                    job_id = f"outbox:{source['source_id']}:{final['outbox_id']}"
+                    root = Path(source["canonical_path"])
+                    self.store.start_job(
+                        str(source["source_id"]),
+                        checkout_id,
+                        root,
+                        str(source["base_oid"]),
+                        int(final["event_sequence"]),
+                        job_id,
+                    )
+                    source_id = str(source["source_id"])
+                    batch_links: dict[str, str] = {}
+                    receipts = self._receipts(
+                        checkout_id, outbox_rows=rows, batch_links=batch_links
+                    )
+                    changed_paths = {receipt[1] for receipt in receipts}
+                    documents: dict[str, Document] = {}
+                    self._apply_receipts(
+                        root,
+                        documents,
+                        receipts,
+                        remaining=remaining,
+                        batch_links=batch_links,
+                    )
+                    self._filter(root, documents, remaining=remaining)
+                    signature = self._policy_signature(
+                        source_id, root, list(changed_paths), remaining
+                    )
+                    removals = changed_paths - documents.keys()
+                    if signature != self._policy_signatures.get(source_id):
+                        # A rule/runtime-policy change may hide unchanged source.
+                        # Load paths only; never reload or re-chunk their contents.
+                        removals.update(
+                            excluded_paths(
+                                root, self.store.paths(source_id), remaining=remaining
+                            )
+                        )
+                    updates: dict[str, Document | None] = dict(documents)
+                    updates.update((path, None) for path in removals)
+                    self.store.update(
+                        source_id=source_id,
+                        checkout_id=checkout_id,
+                        sequence=int(final["event_sequence"]),
+                        outbox_id=int(final["outbox_id"]),
+                        documents=updates,
+                        job_id=job_id,
+                        max_files=MAX_FILES,
+                        max_bytes=MAX_BYTES,
+                        remaining=remaining,
+                    )
+                    self._policy_signatures[source_id] = signature
+                    self._checkout_errors.pop(checkout_id, None)
+                    self._retry_after.pop(checkout_id, None)
+                    job_id = None
+                    completed += len(rows)
+                except _ERRORS as exc:
+                    self._job_failed(job_id, exc, checkout_id=checkout_id)
+                    failures = (retry[0] if retry is not None else 0) + 1
+                    delay = (
+                        0.0 if failures == 1 else min(60.0, float(2 ** (failures - 2)))
+                    )
+                    self._retry_after[checkout_id] = (
+                        failures,
+                        time.monotonic() + delay,
+                    )
+                    job_id = None
+                    if self.error is not None:
+                        break
                 if time.monotonic() >= deadline:
                     break
-            self.error = None
         except _ERRORS as exc:
             self._job_failed(job_id, exc)
         finally:
@@ -765,19 +821,67 @@ class KnowledgeIndex:
             if not eligible_path(path):
                 documents.pop(path, None)
                 continue
-            body = load_candidate_content(self.candidate_dir, artifact)
-            consumed += len(body)
-            if consumed > MAX_BYTES:
-                raise ValueError("lexical accepted artifacts exceed their byte budget")
+            if current_only:
+                baseline = documents.get(path)
+                if (
+                    baseline is not None
+                    and baseline.identity != identity
+                    and current_matches(root, baseline)
+                ):
+                    continue
+            try:
+                body = load_candidate_content(self.candidate_dir, artifact)
+            except (LlmCoordError, OSError):
+                if not current_only:
+                    raise
+                baseline = documents.get(path)
+                if baseline is not None and current_matches(root, baseline):
+                    if baseline.identity == identity:
+                        documents[path] = replace(
+                            baseline, batch_id=(batch_links or {}).get(path)
+                        )
+                    continue
+                fallback = self._read_verified_current(root, path, mode, identity)
+                if fallback is None:
+                    documents.pop(path, None)
+                    continue
+                body = fallback
             document = self._document(
                 path, body, mode, "checkout-event:" + str(sequence), expected=identity
             )
             if document is None:
                 documents.pop(path, None)
             elif not current_only or current_matches(root, document):
+                consumed += len(body)
+                if consumed > MAX_BYTES:
+                    raise ValueError(
+                        "lexical accepted artifacts exceed their byte budget"
+                    )
                 documents[path] = replace(
                     document, batch_id=(batch_links or {}).get(path)
                 )
+
+    @staticmethod
+    def _read_verified_current(
+        root: Path, path: str, mode: str, expected_identity: str
+    ) -> bytes | None:
+        from llm_cli.workspace.isolated import _read, _source
+
+        try:
+            with _source(root, path) as descriptor:
+                current_mode = (
+                    "100755"
+                    if os.fstat(descriptor).st_mode & stat.S_IXUSR
+                    else "100644"
+                )
+                if current_mode != mode:
+                    return None
+                body = _read(descriptor, MAX_FILE)
+        except (OSError, ValueError, RuntimeError, LlmCoordError):
+            return None
+        if content_identity(ObjectKind.REGULAR, mode, body) != expected_identity:
+            return None
+        return body
 
     @staticmethod
     def _filter(

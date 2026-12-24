@@ -317,6 +317,18 @@ def _seatbelt(policy: SandboxPolicy, argv: Sequence[str]) -> list[str]:
         rules.append(f"(deny file-read* {filters('PROTECTED', policy.protected)})")
     if policy.readable:
         rules.append(f"(allow file-read* {filters('READABLE', policy.readable)})")
+        nested_protected = [
+            path
+            for path in policy.protected
+            if any(
+                path != readable and path.is_relative_to(readable)
+                for readable in policy.readable
+            )
+        ]
+        if nested_protected:
+            rules.append(
+                f"(deny file-read* {filters('PROTECTED_NESTED', nested_protected)})"
+            )
     if policy.writable:
         writable = filters("WRITABLE", policy.writable)
         rules.append(f"(allow file-read* file-write* {writable})")
@@ -387,6 +399,15 @@ def _bubblewrap(policy: SandboxPolicy, argv: Sequence[str], cwd: Path) -> list[s
     for path in policy.readable:
         if path.exists():
             command.extend(("--ro-bind", str(path), str(path)))
+    for path in policy.protected:
+        if any(
+            path != readable and path.is_relative_to(readable)
+            for readable in policy.readable
+        ):
+            if path.is_dir():
+                command.extend(("--tmpfs", str(path)))
+            elif path.exists():
+                command.extend(("--ro-bind", "/dev/null", str(path)))
     # Any other host socket the command could see is covered by an empty file.
     for path in _host_sockets():
         if _visible(path, policy):

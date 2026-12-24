@@ -767,7 +767,7 @@ def _capture_paths(
         mode = (
             SYMLINK_MODE
             if is_link
-            else ("100755" if before.st_mode & 0o111 else "100644")
+            else ("100755" if before.st_mode & stat.S_IXUSR else "100644")
         )
         manifest[relative] = {
             "kind": str(kind),
@@ -1799,10 +1799,8 @@ class IsolatedWorkspaceManager:
         return row is not None
 
     def _quarantine_failed_target(self, workspace_id: str) -> bool:
-        """Settle only a verified unbound target after preserving unknown source."""
+        """Settle a verified unbound/orphaned target after archiving unknown source."""
         try:
-            if not self._unbound_switch_target(workspace_id):
-                return False
             state = self.get(workspace_id)
             workspace = self.store.get_workspace(workspace_id)
             checkout = (
@@ -1810,10 +1808,34 @@ class IsolatedWorkspaceManager:
             )
             if state is None or workspace is None or checkout is None:
                 return False
+            if not (
+                self._unbound_switch_target(workspace_id)
+                or self._orphaned_creation(state)
+            ):
+                return False
+            archive = self.managed_root / (".recovery-" + workspace_id)
+            if archive.exists() or archive.is_symlink():
+                with _source(archive, "owner.json") as descriptor:
+                    owner = json.loads(_read(descriptor, 32 * 1024 * 1024))
+                if (
+                    not isinstance(owner, dict)
+                    or owner.get("token") != state.creation_token
+                    or not isinstance(owner.get("root_identity"), list)
+                    or len(owner["root_identity"]) != 2
+                ):
+                    return False
+                self._scrub_private(archive / "files", state)
+            target_path = Path(workspace.canonical_path)
+            if state.stage == "planned" and not (
+                target_path.exists() or target_path.is_symlink()
+            ):
+                self.runtime.cleanup(workspace_id)
+                self._quarantine(workspace_id)
+                return True
             managed = resume_managed_worktree(
                 Path(checkout.canonical_path),
                 managed_root=self.managed_root,
-                registered_path=Path(workspace.canonical_path),
+                registered_path=target_path,
                 task_id=workspace_id,
                 base_oid=state.base_oid,
             )
@@ -2585,10 +2607,7 @@ class IsolatedWorkspaceManager:
                         ).fetchone()
                     if operation is not None and (
                         planned is None
-                        or (
-                            creation_key is not None
-                            and self._quarantine_failed_target(str(planned[0]))
-                        )
+                        or self._quarantine_failed_target(str(planned[0]))
                     ):
                         operation.confirm()
                     raise
@@ -2632,7 +2651,11 @@ class IsolatedWorkspaceManager:
                     "active",
                     "disconnected",
                 }:
-                    scanner.scan_session(session.session_id)
+                    try:
+                        scanner.scan_session(session.session_id)
+                    except LlmCoordError:
+                        if session.session_id == session_id:
+                            raise
             root = Path(checkout.canonical_path)
             head = run_git(
                 root, ["rev-parse", "--verify", "HEAD^{commit}"], check=False

@@ -210,15 +210,8 @@ def set_config_value(
         parsed: object = parsed_document["value"]
     except tomllib.TOMLDecodeError:
         parsed = value
-    header_reference = (
-        len(parts) == 5
-        and parts[:2] == ["mcp", "servers"]
-        and parts[3] == "headers"
-        and isinstance(parsed, str)
-        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", parsed)
-    )
-    if contains_secret_material(value) or (
-        any(_SENSITIVE.search(part) for part in parts) and not header_reference
+    if contains_secret_material(value) or _has_disallowed_sensitive_path(
+        tuple(parts), parsed
     ):
         raise _invalid("secrets belong in provider login or environment variables")
     if path.is_symlink():
@@ -298,7 +291,41 @@ def set_config_value(
     }
 
 
+def _has_disallowed_sensitive_path(parts: tuple[str, ...], value: object) -> bool:
+    if isinstance(value, Mapping):
+        if not value:
+            return any(_SENSITIVE.search(part) for part in parts)
+        return any(
+            _has_disallowed_sensitive_path((*parts, str(name)), item)
+            for name, item in value.items()
+        )
+    if isinstance(value, str) and contains_secret_material(value):
+        return True
+    header_reference = (
+        len(parts) == 5
+        and parts[:2] == ("mcp", "servers")
+        and parts[3] == "headers"
+        and isinstance(value, str)
+        and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value) is not None
+    )
+    return any(_SENSITIVE.search(part) for part in parts) and not header_reference
+
+
+def _check_no_surrogates(value: object) -> None:
+    if isinstance(value, str):
+        if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+            raise _invalid("configuration text must be valid Unicode")
+    elif isinstance(value, Mapping):
+        for name, item in value.items():
+            _check_no_surrogates(name)
+            _check_no_surrogates(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_no_surrogates(item)
+
+
 def _toml(document: dict[str, Any]) -> str:
+    _check_no_surrogates(document)
     lines: list[str] = []
 
     def table(data: dict[str, Any], path: tuple[str, ...], header: str = "") -> None:
@@ -330,6 +357,7 @@ def _toml(document: dict[str, Any]) -> str:
 
 
 def _toml_value(value: object) -> str:
+    _check_no_surrogates(value)
     if isinstance(value, (str, bool, int, list)):
         try:
             return json.dumps(value, ensure_ascii=False)

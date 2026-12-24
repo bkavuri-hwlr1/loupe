@@ -53,7 +53,7 @@ class Request:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Request:
         version = data.get("protocol_version")
-        if not isinstance(version, int):
+        if not isinstance(version, int) or isinstance(version, bool):
             raise EnvelopeError("protocol_version must be an integer")
         params = data.get("params")
         if not isinstance(params, dict):
@@ -92,7 +92,9 @@ class Response:
         if error is not None and not isinstance(error, dict):
             raise EnvelopeError("error must be an object or null")
         revision = data.get("daemon_revision")
-        if revision is not None and not isinstance(revision, int):
+        if revision is not None and (
+            not isinstance(revision, int) or isinstance(revision, bool)
+        ):
             raise EnvelopeError("daemon_revision must be an integer or null")
         return cls(
             request_id=_required_string(data, "request_id"),

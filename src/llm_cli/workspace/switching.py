@@ -47,6 +47,8 @@ class WorkspaceModeSwitcher:
         isolated: IsolatedWorkspaceManager,
         sync: IsolatedSynchronizer,
         publisher: SharedBatchPublisher,
+        *,
+        coordinator: RepositoryCoordinator | None = None,
     ) -> None:
         self.store, self.isolated, self.sync, self.publisher = (
             store,
@@ -54,7 +56,9 @@ class WorkspaceModeSwitcher:
             sync,
             publisher,
         )
-        self.workflow = TaskWorkflow(store, RepositoryCoordinator(store), publisher)
+        self.workflow = TaskWorkflow(
+            store, coordinator or RepositoryCoordinator(store), publisher
+        )
         self.workflow.isolated_sync = sync
         self.fault: Callable[[str], None] = lambda state: None
         self.worker_busy: Callable[[str], bool] = lambda session_id: False
@@ -286,6 +290,7 @@ class WorkspaceModeSwitcher:
                                     "WHERE "
                                     "t.session_id=? "
                                     "AND w.proposal_json IS NOT NULL "
+                                    "AND w.proposal_json <> '[]' "
                                     "AND w.status "
                                     "IN ('awaiting_review','cancelled') AND ("
                                     "EXISTS (SELECT 1 FROM all_task_executions e "
@@ -306,6 +311,7 @@ class WorkspaceModeSwitcher:
                                     state.workspace_id,
                                 ),
                             ).fetchall()
+                            if decode_files(str(item["proposal_json"]))
                         ]
                     # publication_files refuses unresolved incoming divergence and
                     # source conflict markers even for retain/discard switches.

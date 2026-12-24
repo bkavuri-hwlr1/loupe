@@ -609,11 +609,34 @@ class CutoverManager:
                         "reason": "unfinished_publication",
                     }
                 )
-        for workflow in workflows:
+        relevant_workflows = [
+            workflow for workflow in workflows if task_relevant(workflow["task_id"])
+        ]
+        latest_workflow_attempt: dict[str, int] = {}
+        for workflow in relevant_workflows:
+            latest_workflow_attempt[workflow["task_id"]] = max(
+                latest_workflow_attempt.get(workflow["task_id"], 0),
+                int(workflow["attempt"]),
+            )
+        for workflow in relevant_workflows:
+            workflow_id = (
+                workflow["task_id"]
+                if int(workflow["attempt"])
+                == latest_workflow_attempt[workflow["task_id"]]
+                else f"{workflow['task_id']}:{workflow['attempt']}"
+            )
+            if workflow["status"] in {"applying", "undoing"}:
+                blockers.append(
+                    {
+                        "kind": "workflow",
+                        "id": workflow_id,
+                        "reason": "active_workflow_transition",
+                    }
+                )
             dispositions.append(
                 {
                     "kind": "workflow",
-                    "id": workflow["task_id"],
+                    "id": workflow_id,
                     "state": workflow["status"],
                     "default": "retain_history_and_proposal",
                     "allowed": [],

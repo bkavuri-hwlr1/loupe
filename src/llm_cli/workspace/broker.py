@@ -66,7 +66,7 @@ def store_candidate_content(
             )
         return digest
 
-    temporary = candidate_dir / f".{digest}.{os.getpid()}.tmp"
+    temporary = candidate_dir / f".{digest}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW

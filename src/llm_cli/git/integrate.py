@@ -688,6 +688,7 @@ def create_export_ref(
     reflog_message: str,
     branch_name: str | None = None,
     allow_existing_match: bool = False,
+    case_insensitive: bool = False,
 ) -> ExportRefPublication:
     """Create one new export ref by compare-and-swap against absent.
 
@@ -723,14 +724,17 @@ def create_export_ref(
                 details,
             )
 
-    if validated.startswith(_HEADS_REF_PREFIX) and validated in checked_out_branches(
-        repository
-    ):
-        raise LlmCoordError(
-            ErrorCode.TARGET_MOVED,
-            "branch is checked out by a worktree; choose a new --branch name",
-            details,
-        )
+    if validated.startswith(_HEADS_REF_PREFIX):
+        active = checked_out_branches(repository)
+        if validated in active or (
+            case_insensitive
+            and any(item.casefold() == validated.casefold() for item in active)
+        ):
+            raise LlmCoordError(
+                ErrorCode.TARGET_MOVED,
+                "branch is checked out by a worktree; choose a new --branch name",
+                details,
+            )
 
     update = run_git(
         repository,

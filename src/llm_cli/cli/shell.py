@@ -657,7 +657,7 @@ class ChatShell:
                 result = self.client.call(
                     "task." + method, {"task_id": task_id, "allow_unverified": allow}
                 )
-                emit(result, as_json=False, stream=self.stream)
+                emit(result, as_json=False, plain=self.plain, stream=self.stream)
                 return True
             if not allow:
                 self.ui.notice("Applying; required checks run first if needed.")
@@ -679,7 +679,7 @@ class ChatShell:
                     f"Use /checks {task_id} to follow it."
                 )
                 return True
-            emit(result, as_json=False, stream=self.stream)
+            emit(result, as_json=False, plain=self.plain, stream=self.stream)
             return True
         if command in {"/exit", "/quit"}:
             return False
