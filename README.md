@@ -102,7 +102,7 @@ Old daemons predating cross-profile authority ignore the new checkout lock.
 Upgrade only after they stop; the next conversation starts the new daemon.
 For Homebrew, set `HOMEBREW_NO_INSTALL_CLEANUP=1` during upgrade so cleanup does
 not remove an interpreter still in use. See the
-[0.1.0a5 upgrade notes](docs/release-notes/0.1.0a5.md), and the
+[0.1.0a6 upgrade notes](docs/release-notes/0.1.0a6.md), and the
 [0.1.0a3 notes](docs/release-notes/0.1.0a3.md) when coming from 0.1.0a2 or
 earlier. CI tests an existing profile against the candidate code with the
 [in-place upgrade check](tests/fixtures/upgrade_in_place/README.md).
