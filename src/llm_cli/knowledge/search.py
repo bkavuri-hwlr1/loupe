@@ -7,7 +7,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from llm_cli.agent.source_policy import contains_secret_material, excluded_paths
+from llm_cli.agent.source_policy import (
+    contains_secret_material,
+    contains_unsafe_source,
+    excluded_paths,
+)
 from llm_cli.errors import LlmCoordError
 from llm_cli.knowledge.store import Document, KnowledgeStore
 from llm_cli.workspace.identity import ObjectKind, content_identity
@@ -46,13 +50,9 @@ def current_state(root: Path, document: Document) -> str:
             import os
             import stat
 
-            mode = (
-                "100755"
-                if stat.S_IMODE(os.fstat(descriptor).st_mode) & 0o111
-                else "100644"
-            )
+            mode = "100755" if os.fstat(descriptor).st_mode & stat.S_IXUSR else "100644"
             body = _read(descriptor, MAX_FILE)
-            if contains_secret_material(body):
+            if contains_unsafe_source(root, body):
                 return "private"
             identity = content_identity(ObjectKind.REGULAR, mode, body)
             return "current" if identity == document.identity else "stale"
@@ -87,11 +87,17 @@ def search(
     source = store.source(checkout)
     if not source or not source["active_generation"]:
         return {"state": "not_built", "results": []}
+    root = current_root or Path(source["canonical_path"])
+    if contains_unsafe_source(root, query):
+        raise ValueError(
+            "lexical query must be nonempty, safe text of at most 500 characters"
+        )
     terms = re.findall(r"\w+", query, flags=re.UNICODE)[:32]
     if not terms:
         return {"state": "ready", "results": []}
     expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
     deadline = time.monotonic() + 2
+    candidate_limit = max(limit * 32, 256)
     with store.connection() as con:
         con.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1_000)
         rows = con.execute(
@@ -102,12 +108,11 @@ def search(
             "WHERE knowledge_fts MATCH ? AND c.source_id=? "
             "ORDER BY CASE WHEN c.relative_path=? THEN 0 ELSE 1 "
             "END,rank,c.relative_path,c.ordinal LIMIT ?",
-            (expression, source["source_id"], query, limit * 4),
+            (expression, source["source_id"], query, candidate_limit),
         ).fetchall()
-    root = current_root or Path(source["canonical_path"])
     excluded = excluded_paths(
         root,
-        [str(row["relative_path"]) for row in rows],
+        list(dict.fromkeys(str(row["relative_path"]) for row in rows)),
         remaining=lambda: max(0.01, deadline - time.monotonic()),
     )
     results: list[dict[str, Any]] = []
@@ -118,7 +123,7 @@ def search(
             path in excluded
             or not eligible_path(path)
             or path in seen
-            or contains_secret_material(str(row["text"]))
+            or contains_unsafe_source(root, str(row["text"]))
         ):
             continue
         seen.add(path)

@@ -213,7 +213,7 @@ def _encode(value: object) -> str:
 def _stamp(root: Path, path: str) -> list[int] | None:
     try:
         s = (root / path).lstat()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return None
     return [s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns]
 
@@ -670,7 +670,10 @@ def _postflight(
                     files = json.loads(row[0])
                     for path in paths:
                         value = _stamp(root, path)
-                        if value is None or (root / path).is_dir():
+                        target = root / path
+                        if value is None or (
+                            not target.is_symlink() and target.is_dir()
+                        ):
                             files.pop(path, None)
                         else:
                             files[path] = value

@@ -34,18 +34,21 @@ def run_doctor(
         _git_check(),
         _sqlite_check(),
         _fts5_check(),
-        _directory_check(paths.data_dir),
-        _directory_check(paths.state_dir),
-        _directory_check(paths.runtime_dir),
+        _directory_check(paths.data_dir, "data"),
+        _directory_check(paths.state_dir, "state"),
+        _directory_check(paths.runtime_dir, "runtime"),
     ]
-    for database in (paths.control_db, paths.knowledge_db, paths.vectors_db):
-        if database.exists():
-            if database == paths.knowledge_db:
-                try:
-                    validate_owned_sqlite_paths(database)
-                except (OSError, LlmCoordError) as exc:
-                    checks.append(Check("knowledge_storage", False, type(exc).__name__))
-                    continue
+    for label, database in (
+        ("control_storage", paths.control_db),
+        ("knowledge_storage", paths.knowledge_db),
+        ("vectors_storage", paths.vectors_db),
+    ):
+        if database.exists() or database.is_symlink():
+            try:
+                validate_owned_sqlite_paths(database)
+            except (OSError, LlmCoordError) as exc:
+                checks.append(Check(label, False, type(exc).__name__))
+                continue
             checks.extend((_file_mode_check(database), _integrity_check(database)))
     if knowledge_status is not None:
         state = str(knowledge_status.get("state", "unavailable"))
@@ -110,13 +113,14 @@ def _fts5_check() -> Check:
     return Check("sqlite_fts5", True, "available")
 
 
-def _directory_check(path: Path) -> Check:
+def _directory_check(path: Path, label: str | None = None) -> Check:
+    name = f"directory:{label or path.name}"
     try:
         mode = stat.S_IMODE(path.stat().st_mode)
     except OSError as exc:
-        return Check(f"directory:{path.name}", False, str(exc)[:200])
+        return Check(name, False, str(exc)[:200])
     return Check(
-        f"directory:{path.name}",
+        name,
         path.is_dir() and mode & 0o077 == 0,
         f"mode={mode:04o}",
     )

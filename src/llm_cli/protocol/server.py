@@ -52,7 +52,7 @@ class RpcServer:
 
     async def start(self) -> None:
         _assert_bindable(self.socket_path)
-        if self.socket_path.exists():
+        if self.socket_path.exists() or self.socket_path.is_symlink():
             self.socket_path.unlink()
         old_umask = os.umask(0o077)
         try:
@@ -138,6 +138,18 @@ class RpcServer:
             )
         try:
             await write_frame(writer, response.to_dict())
+        except FrameError as exc:
+            fallback = Response(
+                request_id=request_id,
+                ok=False,
+                error={
+                    "code": ErrorCode.CONTEXT_TOO_LARGE.value,
+                    "message": str(exc),
+                },
+                daemon_revision=self._revision,
+            )
+            with contextlib.suppress(ConnectionError, BrokenPipeError, FrameError):
+                await write_frame(writer, fallback.to_dict())
         except (ConnectionError, BrokenPipeError):
             pass
         finally:

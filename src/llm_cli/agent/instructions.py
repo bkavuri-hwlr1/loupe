@@ -19,13 +19,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from llm_cli.agent.source_policy import ensure_safe_content, excluded_paths
+from llm_cli.agent.source_policy import ensure_safe_source, excluded_paths
 from llm_cli.errors import LlmCoordError
 
 INSTRUCTION_FILE_NAMES = ("AGENTS.md", "LOUPE.md")
 MAX_INSTRUCTION_FILE_BYTES = 32 * 1024
 MAX_INSTRUCTION_TOTAL_BYTES = 64 * 1024
 MAX_INSTRUCTION_FILES = 8
+_MAX_INSTRUCTION_SCAN_BYTES = 4 * 1024 * 1024
 _GLOB_CHARACTERS = frozenset("*?[")
 # File text must not be able to open or close the frame that labels it.
 _FRAME_TAG = re.compile(r"<(/?)(instructions)", re.IGNORECASE)
@@ -82,7 +83,7 @@ def discover_instructions(
         budget = min(MAX_INSTRUCTION_FILE_BYTES, MAX_INSTRUCTION_TOTAL_BYTES - total)
         if budget <= 0:
             break
-        loaded = _read_bounded(worktree / relative, budget)
+        loaded = _read_bounded(worktree, worktree / relative, budget)
         if loaded is None:
             continue
         text, truncated = loaded
@@ -125,20 +126,28 @@ def _regular_file(worktree: Path, relative: str) -> bool:
     return current.is_file()
 
 
-def _read_bounded(path: Path, budget: int) -> tuple[str, bool] | None:
+def _read_bounded(worktree: Path, path: Path, budget: int) -> tuple[str, bool] | None:
+    scan_limit = max(budget + 4096, _MAX_INSTRUCTION_SCAN_BYTES)
     try:
         with path.open("rb") as stream:
-            raw = stream.read(budget + 1)
+            full_raw = stream.read(scan_limit + 1)
     except OSError:
         return None
-    truncated = len(raw) > budget
-    raw = raw[:budget]
+    if b"\x00" in full_raw:
+        return None
+    over_scan = len(full_raw) > scan_limit
+    screen_raw = full_raw[:scan_limit]
     try:
-        # Only a cut at the size bound may split a character.
-        text = raw.decode("utf-8", errors="ignore" if truncated else "strict")
-        ensure_safe_content(text)
+        full_text = screen_raw.decode(
+            "utf-8", errors="ignore" if over_scan else "strict"
+        )
+        ensure_safe_source(worktree, full_text)
     except (UnicodeDecodeError, LlmCoordError):
         return None
+    truncated = len(full_raw) > budget
+    raw = screen_raw[:budget]
+    # Only a cut at the size bound may split a character.
+    text = raw.decode("utf-8", errors="ignore" if truncated else "strict")
     return text, truncated
 
 

@@ -339,6 +339,10 @@ def test_pmset_log_parser_extracts_sleep_wake_events_within_window(
 def test_e5_all_pressures_and_pmset_attachment_pass_end_to_end(
     soak: ModuleType, tmp_path: Path
 ) -> None:
+    from llm_cli.execution.sandbox import available_sandbox
+
+    if available_sandbox() is None:
+        pytest.skip("working command sandbox required")
     pmset_file = tmp_path / "pmset.log"
     now_utc = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S +0000")
     pmset_file.write_text(f"{now_utc} Wake     Synthetic wake during test\n")
@@ -495,6 +499,10 @@ def test_injected_missed_watch_event_fails_soak(
 
 
 def test_injected_build_leak_fails_soak(soak: ModuleType, tmp_path: Path) -> None:
+    from llm_cli.execution.sandbox import available_sandbox
+
+    if available_sandbox() is None:
+        pytest.skip("working command sandbox required")
     result = soak.run(
         options(soak, tmp_path, "--isolated-process", "--inject-build-leak")
     )

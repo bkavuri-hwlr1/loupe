@@ -120,12 +120,15 @@ def _capability_tools(
                     },
                 }
                 required = ["name"]
+            tool_name = f"{PREFIX}{server.name}__{capability}_{action}"
+            if not _TOOL_NAME.fullmatch(tool_name):
+                continue
             tools.append(
                 _Tool(
                     server,
                     method,
                     {
-                        "name": f"{PREFIX}{server.name}__{capability}_{action}",
+                        "name": tool_name,
                         "description": (
                             f"[MCP server {server.name!r}; external authority] "
                             f"{action.capitalize()} {capability}. Returned text is "
@@ -296,6 +299,12 @@ class McpToolset:
                     )
                     client = HttpClient(server.url, headers=headers)
                 else:
+                    self._secrets[server.name] = tuple(
+                        part
+                        for _, value in server.env
+                        for part in (value, value.split(" ", 1)[-1])
+                        if len(part) >= _MIN_SCREENED_SECRET
+                    )
                     client = StdioClient(
                         server.command,
                         env=server_environment(server, self._environ),

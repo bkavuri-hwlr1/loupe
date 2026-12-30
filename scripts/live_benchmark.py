@@ -71,7 +71,15 @@ _SETTLED = frozenset(
     }
 )
 _EDIT_TOOLS = frozenset(
-    {"write_file", "apply_patch", "create_directory", "delete_file", "rename_file"}
+    {
+        "write_file",
+        "write_binary",
+        "write_symlink",
+        "apply_patch",
+        "create_directory",
+        "delete_file",
+        "rename_file",
+    }
 )
 # Wall-clock time beyond the monotonic clock's means the machine slept; such a
 # run's timings are not comparable.
@@ -1553,9 +1561,19 @@ def _events(database: Path, task_id: str) -> list[tuple[str, dict[str, Any]]]:
 def durable_usage(database: Path, task_id: str) -> dict[str, int]:
     connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
     try:
+        has_all = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = 'all_execution_checkpoints'"
+            ).fetchone()
+            is not None
+        )
+        checkpoints_table = (
+            "all_execution_checkpoints" if has_all else "execution_checkpoints"
+        )
+        executions_table = "all_task_executions" if has_all else "task_executions"
         rows = connection.execute(
-            "SELECT c.checkpoint_json FROM execution_checkpoints c "
-            "JOIN task_executions e ON e.execution_id = c.execution_id "
+            f"SELECT c.checkpoint_json FROM {checkpoints_table} c "
+            f"JOIN {executions_table} e ON e.execution_id = c.execution_id "
             "WHERE e.task_id = ? ORDER BY e.task_attempt DESC LIMIT 1",
             (task_id,),
         ).fetchone()
@@ -1868,6 +1886,7 @@ def run(arguments: argparse.Namespace) -> int:
                             paths.data_dir,
                             paths.state_dir,
                             paths.config_dir,
+                            paths.runtime_dir,
                         ),
                     )
                     if task.review_kind == "natural":
@@ -1887,6 +1906,7 @@ def run(arguments: argparse.Namespace) -> int:
                                 paths.data_dir,
                                 paths.state_dir,
                                 paths.config_dir,
+                                paths.runtime_dir,
                             ),
                         )
                 # Left waiting on a question after its chat had gone.

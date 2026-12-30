@@ -569,8 +569,8 @@ def _classify(state: _Root, area: str, relative: str, structural: bool) -> str:
     if area == "tree":
         if not parts:
             return "ignore"
-        if parts[0] != ".git":
-            if parts[-1] == ".gitignore":
+        if parts[0].casefold() != ".git":
+            if parts[-1].casefold() == ".gitignore":
                 return "policy"
             folded = key(relative)
             position = folded.find("/")
@@ -578,7 +578,16 @@ def _classify(state: _Root, area: str, relative: str, structural: bool) -> str:
                 if folded[:position] in state.unwatched:
                     return "ignore"
                 position = folded.find("/", position + 1)
-            return "ignore" if folded in state.unwatched else "source"
+            if folded in state.unwatched:
+                if structural:
+                    try:
+                        status = os.lstat(Path(state.real) / relative)
+                    except OSError:
+                        status = None
+                    if status is not None and not stat.S_ISDIR(status.st_mode):
+                        return "policy"
+                return "ignore"
+            return "source"
         if len(parts) == 1:
             # The repository link itself was created, removed or replaced.
             return "policy" if structural else "git"
@@ -946,11 +955,19 @@ class _FSEvents(_Backend):
         ):
             if base is None:
                 continue
-            for candidate, prefix in ((path, base), (key(path), key(base))):
-                if candidate == prefix:
-                    return area, ""
-                if candidate.startswith(prefix + "/"):
-                    return area, path[len(base) + 1 :]
+            if path == base:
+                return area, ""
+            if path.startswith(base + "/"):
+                return area, path[len(base) + 1 :]
+            path_parts = [part for part in path.split("/") if part]
+            base_parts = [part for part in base.split("/") if part]
+            if len(path_parts) >= len(base_parts) and all(
+                key(left) == key(right)
+                for left, right in zip(
+                    path_parts[: len(base_parts)], base_parts, strict=True
+                )
+            ):
+                return area, "/".join(path_parts[len(base_parts) :])
         return None
 
 
@@ -1205,12 +1222,29 @@ class _Inotify(_Backend):
             return
         relative = f"{directory}/{name}" if directory and name else directory or name
         is_dir = bool(mask & _IN_ISDIR)
-        source = area == "tree" and relative.split("/", 1)[0] != ".git"
+        source = area == "tree" and relative.split("/", 1)[0].casefold() != ".git"
         if is_dir and mask & (_IN_MOVED_FROM | _IN_MOVED_TO) and source:
             # Moved watches keep their old names. Rebuild them, and narrow
             # nothing until then.
             lost.append((state, "a watched directory was renamed", False))
             return
+        if (
+            is_dir
+            and mask & _IN_CREATE
+            and (
+                (area == "common" and relative == "info" and state.common is not None)
+                or (area == "tree" and relative == ".git/info")
+            )
+        ):
+            target_dir = (
+                Path(state.common) / "info"
+                if area == "common" and state.common is not None
+                else Path(state.real) / relative
+            )
+            try:
+                self._watch(state, area, relative, target_dir, recursive=False)
+            except _Unsupported as exc:
+                lost.append((state, str(exc), True))
         if (
             is_dir
             and mask & _IN_CREATE

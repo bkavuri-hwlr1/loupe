@@ -433,14 +433,38 @@ class CommandRunner:
         """Expose ignored dependency folders read-only at their usual paths."""
 
         readable: list[Path] = []
-        for relative in self.dependency_paths:
+        for raw_relative in self.dependency_paths:
+            try:
+                relative = normalize_changed_path(raw_relative)
+            except ValueError:
+                continue
+            if relative != raw_relative or relative in {"", "."}:
+                continue
+            parts = Path(relative).parts
+            if any(part.casefold() == ".git" for part in parts):
+                continue
+            step = self.root
+            link_step = source
+            traverses_symlink = False
+            for part in parts:
+                step = step / part
+                link_step = link_step / part
+                if step.is_symlink() or link_step.is_symlink():
+                    traverses_symlink = True
+                    break
+            if traverses_symlink:
+                continue
             original = self.root / relative
             link = source / relative
-            if (
-                original.is_symlink()
-                or not original.is_dir()
-                or link.exists()
-                or link.is_symlink()
+            if not original.is_dir() or link.exists() or link.is_symlink():
+                continue
+            resolved = original.resolve()
+            if resolved == self.root or not resolved.is_relative_to(self.root):
+                continue
+            if any(
+                (resolved == protected or resolved.is_relative_to(protected))
+                and not self.root.is_relative_to(protected)
+                for protected in self.protected
             ):
                 continue
             ignored = run_git(
@@ -450,7 +474,7 @@ class CommandRunner:
                 continue
             link.parent.mkdir(parents=True, exist_ok=True)
             link.symlink_to(original, target_is_directory=True)
-            readable.append(original.resolve())
+            readable.append(resolved)
         return tuple(readable)
 
     def _environment(self, home: Path) -> dict[str, str]:

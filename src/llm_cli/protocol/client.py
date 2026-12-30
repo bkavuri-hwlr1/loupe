@@ -22,6 +22,10 @@ from llm_cli.protocol.envelopes import Request, Response
 from llm_cli.protocol.framing import read_frame, write_frame
 
 
+class _PostSendError(Exception):
+    """Raised after request bytes were written to the daemon transport."""
+
+
 class DaemonClient:
     def __init__(self, paths: AppPaths, *, timeout_seconds: float = 5.0) -> None:
         self.paths = paths
@@ -44,7 +48,7 @@ class DaemonClient:
         )
         try:
             response = asyncio.run(self._call_once(request))
-        except (asyncio.IncompleteReadError, TimeoutError) as exc:
+        except (_PostSendError, asyncio.IncompleteReadError, TimeoutError) as exc:
             # The daemon may have committed the mutation before its response
             # was lost. Report uncertainty without issuing the request again.
             raise LlmCoordError(
@@ -65,7 +69,7 @@ class DaemonClient:
             self._start_and_wait()
             try:
                 response = asyncio.run(self._call_once(request))
-            except (asyncio.IncompleteReadError, OSError) as retry_exc:
+            except (_PostSendError, asyncio.IncompleteReadError, OSError) as retry_exc:
                 raise LlmCoordError(
                     ErrorCode.DAEMON_UNAVAILABLE,
                     "the daemon request did not finish after startup; "
@@ -156,7 +160,9 @@ class DaemonClient:
         reader, writer = await asyncio.wait_for(
             asyncio.open_unix_connection(self.paths.socket), self.timeout_seconds
         )
+        sent = False
         try:
+            sent = True
             await asyncio.wait_for(
                 write_frame(writer, request.to_dict()), self.timeout_seconds
             )
@@ -168,9 +174,32 @@ class DaemonClient:
                     "daemon response request ID does not match",
                 )
             return response
+        except (asyncio.IncompleteReadError, TimeoutError, OSError) as exc:
+            if sent:
+                raise _PostSendError(str(exc)) from exc
+            raise
         finally:
             writer.close()
-            await writer.wait_closed()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+
+    def _ping_ready(self) -> bool:
+        if not self.paths.socket.exists():
+            return False
+        try:
+            result = asyncio.run(
+                self._call_once(
+                    Request.create(
+                        request_id=new_id("ready"),
+                        method="system.ping",
+                        params={},
+                        profile_id=self.paths.profile_id,
+                    )
+                )
+            )
+            return result.ok
+        except (_PostSendError, TimeoutError, OSError, LlmCoordError):
+            return False
 
     def wait_until_stopped(self, timeout_seconds: float) -> bool:
         """Wait until no daemon process owns this profile's singleton lock.
@@ -188,12 +217,17 @@ class DaemonClient:
 
     def _start_and_wait(self) -> None:
         self.paths.ensure()
-        if not self.wait_until_stopped(self.timeout_seconds):
-            raise LlmCoordError(
-                ErrorCode.DAEMON_UNAVAILABLE,
-                "the Loupe background service is still stopping; try again in "
-                f"a moment. If this persists, see {self.paths.log_file}",
-            )
+        stop_deadline = time.monotonic() + self.timeout_seconds
+        while _lock_held(self.paths.lock_file):
+            if self._ping_ready():
+                return
+            if time.monotonic() >= stop_deadline:
+                raise LlmCoordError(
+                    ErrorCode.DAEMON_UNAVAILABLE,
+                    "the Loupe background service is still stopping; try again in "
+                    f"a moment. If this persists, see {self.paths.log_file}",
+                )
+            time.sleep(0.05)
         log = self.paths.log_file.open("ab", buffering=0)
         make_private_file(self.paths.log_file)
         try:
@@ -221,22 +255,8 @@ class DaemonClient:
             log.close()
         deadline = time.monotonic() + self.timeout_seconds
         while time.monotonic() < deadline:
-            if self.paths.socket.exists():
-                try:
-                    result = asyncio.run(
-                        self._call_once(
-                            Request.create(
-                                request_id=new_id("ready"),
-                                method="system.ping",
-                                params={},
-                                profile_id=self.paths.profile_id,
-                            )
-                        )
-                    )
-                    if result.ok:
-                        return
-                except (TimeoutError, OSError):
-                    pass
+            if self._ping_ready():
+                return
             time.sleep(0.05)
         # Nothing was sent to a daemon, so the request outcome is not unknown.
         raise LlmCoordError(

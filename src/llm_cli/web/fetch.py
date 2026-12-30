@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
-import os
 import re
 import socket
 import ssl
@@ -86,13 +85,34 @@ def _proxy_for(
     explicit: str | None,
     environ: Mapping[str, str],
 ) -> tuple[str, int] | None:
-    bypass = environ.get("no_proxy", environ.get("NO_PROXY", ""))
+    bypass = environ.get("no_proxy") or environ.get("NO_PROXY") or ""
     authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
     if proxy_bypass_environment(authority, {"no": bypass}):
         return None
     key = f"{scheme}_proxy"
-    url = explicit or environ.get(key, environ.get(key.upper(), ""))
+    url = explicit or environ.get(key) or environ.get(key.upper()) or ""
     return check_proxy(url) if url else None
+
+
+_NAT64_PREFIXES = (
+    ipaddress.IPv6Network("64:ff9b::/96"),
+    ipaddress.IPv6Network("64:ff9b:1::/48"),
+)
+
+
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if not ip.is_global or ip.is_multicast:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if any(ip in prefix for prefix in _NAT64_PREFIXES):
+            return False
+        if ip.ipv4_mapped is not None and not _is_public_ip(ip.ipv4_mapped):
+            return False
+        if ip.sixtofour is not None and not _is_public_ip(ip.sixtofour):
+            return False
+        if ip.teredo is not None and not all(_is_public_ip(item) for item in ip.teredo):
+            return False
+    return True
 
 
 def public_addresses(host: str, port: int) -> list[str]:
@@ -105,7 +125,7 @@ def public_addresses(host: str, port: int) -> list[str]:
     addresses = sorted({str(info[4][0]) for info in infos})
     for address in addresses:
         ip = ipaddress.ip_address(address.split("%", 1)[0])
-        if not ip.is_global or ip.is_multicast:
+        if not _is_public_ip(ip):
             raise WebFetchError(f"{host} is not a public address")
     if not addresses:
         raise WebFetchError(f"{host} could not be resolved")
@@ -148,7 +168,7 @@ def fetch(
     """
 
     context = tls or ssl.create_default_context()
-    environment = os.environ if environ is None else environ
+    environment: Mapping[str, str] = {} if environ is None else environ
     current = url
     for _ in range(_MAX_REDIRECTS + 1):
         scheme, host, port = check_url(current)

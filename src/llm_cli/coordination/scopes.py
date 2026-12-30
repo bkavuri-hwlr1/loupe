@@ -241,6 +241,10 @@ def changed_paths_covered(
 def normalize_changed_path(value: str) -> str:
     """Validate a trusted Git path as an exact path rather than a scope."""
 
+    if not isinstance(value, str):
+        raise ScopeValidationError("changed path must be a string")
+    if "\\" in value or value != value.strip():
+        raise ScopeValidationError("changed path must be an exact repository path")
     path = normalize_scope(value)
     if path == WHOLE_REPOSITORY_SCOPE or path.endswith("/"):
         raise ScopeValidationError("changed path must be an exact repository path")

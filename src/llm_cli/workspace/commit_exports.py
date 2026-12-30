@@ -101,18 +101,38 @@ def _tree_entries(
     return entries
 
 
+def _implicit_directory_markers(files: tuple[BatchFile, ...]) -> set[str]:
+    non_dirs = [
+        item.relative_path
+        for item in files
+        if item.content is not None and item.mode != DIRECTORY_MODE
+    ]
+    implicit: set[str] = set()
+    for item in files:
+        if item.base.absent and item.mode == DIRECTORY_MODE:
+            prefix = item.relative_path + "/"
+            if any(path.startswith(prefix) for path in non_dirs):
+                implicit.add(item.relative_path)
+    return implicit
+
+
 def _check_base(repository: Path, parent: str, files: tuple[BatchFile, ...]) -> None:
     changed = {item.relative_path for item in files}
+    implicit_dirs = _implicit_directory_markers(files)
     entries = _tree_entries(repository, parent, changed)
     mismatches = []
     for item in files:
         path = item.relative_path
         if item.base.kind == ObjectKind.DIRECTORY_MARKER or item.mode == DIRECTORY_MODE:
-            raise LlmCoordError(
-                ErrorCode.CONFIG_INVALID,
-                "Git cannot export an explicit directory marker",
-                {"path": path},
-            )
+            if path not in implicit_dirs:
+                raise LlmCoordError(
+                    ErrorCode.CONFIG_INVALID,
+                    "Git cannot export an explicit directory marker",
+                    {"path": path},
+                )
+            if path in entries and entries[path][0] != "040000":
+                mismatches.append(path)
+            continue
         expected = None
         if not item.base.absent:
             if item.original is None:
@@ -129,7 +149,9 @@ def _check_base(repository: Path, parent: str, files: tuple[BatchFile, ...]) -> 
         # that parent. The same ambiguity can appear within the change itself.
         for ancestor in Path(path).parents:
             name = ancestor.as_posix()
-            if name in changed or (name in entries and entries[name][0] != "040000"):
+            if (name in changed and name not in implicit_dirs) or (
+                name in entries and entries[name][0] != "040000"
+            ):
                 mismatches.append(path)
                 break
     if mismatches:
@@ -181,16 +203,19 @@ def build_export_tree(
     *,
     source_root: Path,
     runtime_paths: tuple[str, ...],
+    fallback_root: Path | None = None,
 ) -> str:
     """Return an unreachable tree for a previously frozen, screened change.
 
     The caller supplies the exact parent recorded in the export intent.
     This operation can be replayed without creating a commit or reference.
     """
-    if not source_root.is_dir():
+    if not source_root.is_dir() and (
+        fallback_root is None or not fallback_root.is_dir()
+    ):
         raise LlmCoordError(ErrorCode.REPOSITORY_UNSAFE, "export source is unavailable")
     export_manifest(files)
-    check_export_privacy(source_root, files, runtime_paths)
+    check_export_privacy(source_root, files, runtime_paths, fallback_root=fallback_root)
     parent = resolve_exact_commit(repository, parent_oid)
     _check_base(repository, parent, files)
     regular = [
@@ -204,6 +229,8 @@ def build_export_tree(
         _check_attributes(repository, regular, index)
         updates = bytearray()
         for item in files:
+            if item.mode == DIRECTORY_MODE:
+                continue
             mode, oid = "0", "0" * len(parent)
             if item.content is not None:
                 result = run_git(
@@ -231,13 +258,22 @@ def build_export_tree(
         return tree.stdout.strip()
 
 
-def _check_message_privacy(source_root: Path, message: str) -> None:
-    try:
-        ensure_safe_source(source_root, message.encode("utf-8"))
-    except LlmCoordError:
-        raise _unsafe(
-            "screened content cannot appear in commit export message"
-        ) from None
+def _check_message_privacy(
+    source_root: Path, message: str, *, fallback_root: Path | None = None
+) -> None:
+    encoded = message.encode("utf-8")
+    roots = (
+        (source_root,)
+        if fallback_root is None or fallback_root == source_root
+        else (source_root, fallback_root)
+    )
+    for candidate_root in roots:
+        try:
+            ensure_safe_source(candidate_root, encoded)
+        except LlmCoordError:
+            raise _unsafe(
+                "screened content cannot appear in commit export message"
+            ) from None
 
 
 def _prepare_message(
@@ -246,6 +282,7 @@ def _prepare_message(
     source_kind: str,
     source_id: str,
     source_root: Path,
+    fallback_root: Path | None = None,
 ) -> str:
     if message is None:
         safe_id = (
@@ -265,7 +302,7 @@ def _prepare_message(
                 "commit export --message must be non-empty UTF-8 up to 64 KiB",
             )
         text = message if message.endswith("\n") else message + "\n"
-    _check_message_privacy(source_root, text)
+    _check_message_privacy(source_root, text, fallback_root=fallback_root)
     return text
 
 
@@ -430,7 +467,15 @@ class CommitExporter:
                 self._exporter._prime_privacy(workspace_id)
                 if row is None:
                     assert source is not None
-                    if not source.root.is_dir():
+                    source_ws = self.store.get_workspace(source.workspace_id)
+                    retired_isolated = (
+                        source_ws is not None
+                        and source_ws.mode == "isolated"
+                        and source_ws.state == "retired"
+                    )
+                    if not source.root.is_dir() and not (
+                        retired_isolated and root.is_dir()
+                    ):
                         raise _unsafe("export source is unavailable")
                     target_ref = (
                         validate_export_branch_name(root, branch)
@@ -455,6 +500,7 @@ class CommitExporter:
                         source_kind=source.kind,
                         source_id=source.identifier,
                         source_root=source.root,
+                        fallback_root=root,
                     )
                     files, manifest, runtime = self._exporter.prepare_source(
                         source, extra_commit=(root, parent_oid)
@@ -513,10 +559,14 @@ class CommitExporter:
                 files = self._exporter._cached_files(row)
                 source_root = Path(row["source_root"])
                 runtime_paths = tuple(json.loads(row["runtime_paths_json"]))
-                if not source_root.is_dir():
+                if not source_root.is_dir() and not root.is_dir():
                     raise _unsafe("export source is unavailable")
-                check_export_privacy(source_root, files, runtime_paths)
-                _check_message_privacy(source_root, str(row["commit_message"]))
+                check_export_privacy(
+                    source_root, files, runtime_paths, fallback_root=root
+                )
+                _check_message_privacy(
+                    source_root, str(row["commit_message"]), fallback_root=root
+                )
                 identity = CommitIdentity(
                     author_name=str(row["author_name"]),
                     author_email=str(row["author_email"]),
@@ -538,6 +588,7 @@ class CommitExporter:
                             files,
                             source_root=source_root,
                             runtime_paths=runtime_paths,
+                            fallback_root=root,
                         )
                     if recorded is not None and built != str(recorded):
                         raise _unsafe(
@@ -613,6 +664,7 @@ class CommitExporter:
                             ),
                             branch_name=row["branch_name"],
                             allow_existing_match=True,
+                            case_insensitive=checkout.path_case_insensitive,
                         )
                     self.fault("ref_published")
                     row = self._update(

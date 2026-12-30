@@ -14,7 +14,11 @@ from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from functools import partial
 
-from llm_cli.agent.source_policy import contains_secret_material, source_deadline
+from llm_cli.agent.source_policy import (
+    contains_secret_material,
+    contains_unsafe_source,
+    source_deadline,
+)
 from llm_cli.agent.tools import TaskCancelled, ToolBroker, tool_schemas
 from llm_cli.coordination.scopes import normalize_changed_path
 from llm_cli.providers.base import (
@@ -96,13 +100,17 @@ class Reviewer:
         budget = parent.reserve_calls(_MAX_CALLS, keep=5)
         used = 0
         try:
+            if budget <= 0:
+                return ReviewResult(
+                    failure="not enough tool-call budget remained for review"
+                )
             message = json.dumps(
                 {"original_task": task, "proposal": dict(context)}, ensure_ascii=False
             )
             # Never review a prefix and describe it as the exact proposal.
             if len(message.encode()) > _MAX_INPUT_BYTES:
                 return ReviewResult(failure="the complete review input is too large")
-            if contains_secret_material(message):
+            if contains_unsafe_source(parent.worktree, message):
                 return ReviewResult(
                     failure="the review input contained secret material"
                 )
@@ -183,7 +191,7 @@ class Reviewer:
                     # read source or mutate broker observations after return.
                     with source_deadline(self._checked_remaining):
                         result = view.invoke(call.name, call.arguments)
-                    if contains_secret_material(result.content):
+                    if contains_unsafe_source(parent.worktree, result.content):
                         results.append(
                             ToolCallResult(
                                 call.call_id, "Secret output withheld.", True

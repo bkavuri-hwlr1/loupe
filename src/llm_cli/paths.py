@@ -180,7 +180,7 @@ def validate_owned_sqlite_paths(database: Path) -> tuple[Path, ...]:
         if (
             not stat.S_ISREG(metadata.st_mode)
             or metadata.st_uid != os.getuid()
-            or metadata.st_nlink != 1
+            or metadata.st_nlink > 1
         ):
             raise LlmCoordError(
                 ErrorCode.CONFIG_INVALID,
@@ -191,12 +191,20 @@ def validate_owned_sqlite_paths(database: Path) -> tuple[Path, ...]:
 
 def _ensure_private_directory(path: Path) -> None:
     reject_symlink_components(path)
+    missing_app_ancestors = [
+        ancestor
+        for ancestor in path.parents
+        if _APP_DIR in ancestor.parts and not ancestor.exists()
+    ]
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     reject_symlink_components(path)
     if not path.is_dir():
         raise LlmCoordError(
             ErrorCode.CONFIG_INVALID, f"state path is not a directory: {path}"
         )
+    for ancestor in reversed(missing_app_ancestors):
+        if ancestor.is_dir() and not ancestor.is_symlink():
+            ancestor.chmod(0o700)
     path.chmod(0o700)
 
 

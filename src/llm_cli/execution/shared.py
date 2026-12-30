@@ -72,6 +72,7 @@ from llm_cli.execution.workspace import Execution, assert_execution_regime
 from llm_cli.mcp.tools import McpToolset
 from llm_cli.storage.connection import immediate_transaction
 from llm_cli.workspace.batches import BatchFile, SharedBatchPublisher
+from llm_cli.workspace.broker import WorkspaceBrokerError
 from llm_cli.workspace.context import SharedCoordinationContext
 from llm_cli.workspace.external import ExternalWorkspaceScanner
 from llm_cli.workspace.identity import SYMLINK_MODE, FileIdentity
@@ -922,13 +923,34 @@ class SharedTaskExecutionRunner:
                                 f"({len(before)} -> {len(after)} bytes)\n"
                             )
                             continue
+                        try:
+                            decoded_before = before.decode("utf-8")
+                            decoded_after = (
+                                None if file.content is None else after.decode("utf-8")
+                            )
+                        except UnicodeDecodeError:
+                            contents.append(
+                                {
+                                    "path": file.relative_path,
+                                    "kind": "binary",
+                                    "before_digest": file.base.digest,
+                                    "after_digest": hashlib.sha256(after).hexdigest(),
+                                    "before_size": len(before),
+                                    "after_size": len(after),
+                                    "mode": file.mode,
+                                }
+                            )
+                            line_counts[file.relative_path] = 0
+                            sections.append(
+                                f"Path {file.relative_path}: typed replacement "
+                                f"({len(before)} -> {len(after)} bytes)\n"
+                            )
+                            continue
                         contents.append(
                             {
                                 "path": file.relative_path,
-                                "original": before.decode(),
-                                "candidate": (
-                                    None if file.content is None else after.decode()
-                                ),
+                                "original": decoded_before,
+                                "candidate": decoded_after,
                                 "mode": file.mode,
                                 "permissions": file.permissions,
                             }
@@ -942,8 +964,8 @@ class SharedTaskExecutionRunner:
                         )
                         sections.extend(
                             difflib.unified_diff(
-                                before.decode().splitlines(keepends=True),
-                                after.decode().splitlines(keepends=True),
+                                decoded_before.splitlines(keepends=True),
+                                (decoded_after or "").splitlines(keepends=True),
                                 fromfile="a/" + file.relative_path,
                                 tofile="b/" + file.relative_path,
                             )
@@ -1225,7 +1247,7 @@ class SharedTaskExecutionRunner:
                         isinstance(key, str) and type(value) is int and value >= 0
                         for key, value in totals.items()
                     )
-                    and any(key.startswith("review_") for key in totals)
+                    and bool(totals)
                 ):
                     self.store.record_execution_usage(execution.execution_id, totals)
             if (
@@ -1233,16 +1255,25 @@ class SharedTaskExecutionRunner:
                 and self.publisher.get(execution.execution_id) is None
             ):
                 files = broker.candidates()
+                if isolated and row["agent_mode"] != "plan":
+                    with suppress(WorkspaceBrokerError, LlmCoordError):
+                        files = self.isolated_sync.publication_files(
+                            workspace.workspace_id, files
+                        )
                 if files or isinstance(exc, TaskCancelled):
                     self.workflow.retain(
                         task.task_id, task.attempt, execution.execution_id, files
                     )
+                    fail_verification_root = (
+                        Path(checkout.canonical_path) if isolated else broker.worktree
+                    )
+                    fail_runtime_root = broker.worktree if isolated else None
                     verification = verification_status(
                         self.store,
                         row,
-                        verification_root,
+                        fail_verification_root,
                         files,
-                        runtime_root=runtime_root,
+                        runtime_root=fail_runtime_root,
                     )
                     self.workflow.hold(
                         task.task_id,
@@ -1480,11 +1511,26 @@ class SharedTaskExecutionRunner:
                         files = (
                             decode_files(encoded) if isinstance(encoded, str) else ()
                         )
+                        rec_isolated = bool(workspace and workspace.mode == "isolated")
+                        rec_checkout = (
+                            self.store.get_checkout(workspace.checkout_id)
+                            if workspace is not None
+                            else None
+                        )
+                        rec_verification_root = (
+                            Path(rec_checkout.canonical_path)
+                            if rec_isolated and rec_checkout is not None
+                            else Path(execution.worktree_path)
+                        )
+                        rec_runtime_root = (
+                            Path(execution.worktree_path) if rec_isolated else None
+                        )
                         verification = verification_status(
                             self.store,
                             retained or workflow,
-                            Path(execution.worktree_path),
+                            rec_verification_root,
                             files,
+                            runtime_root=rec_runtime_root,
                         )
                         self.workflow.hold(
                             execution.task_id,

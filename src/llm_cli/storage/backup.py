@@ -71,14 +71,17 @@ def backup_profile(paths: AppPaths, output: Path | None = None) -> dict[str, obj
     databases = []
     omitted = []
     for source in (paths.control_db, paths.knowledge_db, paths.vectors_db):
-        if source != paths.control_db and not source.exists():
+        if (
+            source != paths.control_db
+            and not source.exists()
+            and not source.is_symlink()
+        ):
             omitted.append(source.name)
             continue
-        if source == paths.knowledge_db:
-            try:
-                validate_owned_sqlite_paths(source)
-            except (OSError, LlmCoordError) as exc:
-                raise BackupError("optional knowledge database path is unsafe") from exc
+        try:
+            validate_owned_sqlite_paths(source)
+        except (OSError, LlmCoordError) as exc:
+            raise BackupError(f"database path is unsafe: {source.name}") from exc
         metadata = backup_database(source, directory / source.name)
         databases.append(
             {
@@ -125,6 +128,9 @@ def backup_database(
         os.chmod(temporary_path, 0o600)
         digest, size = _digest_and_fsync(temporary_path)
         os.replace(temporary_path, destination_path)
+        for suffix in ("-wal", "-shm"):
+            with suppress(OSError):
+                Path(f"{temporary_path}{suffix}").unlink(missing_ok=True)
         temporary_path = None
         _fsync_directory(destination_path.parent)
     except BackupError:
@@ -135,8 +141,13 @@ def backup_database(
         ) from error
     finally:
         if temporary_path is not None:
-            with suppress(OSError):
-                temporary_path.unlink(missing_ok=True)
+            for candidate in (
+                temporary_path,
+                Path(f"{temporary_path}-wal"),
+                Path(f"{temporary_path}-shm"),
+            ):
+                with suppress(OSError):
+                    candidate.unlink(missing_ok=True)
 
     return BackupMetadata(
         path=destination_path,
@@ -154,8 +165,10 @@ def _absolute_path(value: str | Path) -> Path:
 
 
 def _validate_paths(source: Path, destination: Path) -> None:
-    if not source.exists():
+    if not source.exists() and not source.is_symlink():
         raise BackupError(f"backup source does not exist: {source}")
+    if source.is_symlink():
+        raise BackupError(f"backup source path is unsafe: {source}")
     if not source.is_file():
         raise BackupError(f"backup source is not a regular file: {source}")
 
@@ -180,6 +193,10 @@ def _validate_paths(source: Path, destination: Path) -> None:
         raise BackupError("backup source and destination must be different files")
     if destination.exists() and source.samefile(destination):
         raise BackupError("backup source and destination must be different files")
+    try:
+        validate_owned_sqlite_paths(source)
+    except (OSError, LlmCoordError) as exc:
+        raise BackupError(f"backup source path is unsafe: {source}") from exc
 
 
 def _temporary_database_path(parent: Path) -> Path:
@@ -198,6 +215,18 @@ def _copy_and_validate(
     *,
     timeout_seconds: float,
 ) -> int:
+    if Path(f"{source}-wal").exists():
+        with (
+            suppress(sqlite3.Error, OSError),
+            closing(
+                sqlite3.connect(
+                    source,
+                    isolation_level=None,
+                    timeout=min(timeout_seconds, 2.0),
+                )
+            ) as checkpoint_connection,
+        ):
+            checkpoint_connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
     source_uri = f"{source.as_uri()}?mode=ro"
     with (
         closing(

@@ -143,7 +143,7 @@ def load_settings(path: Path, *, profile_id: str = "default") -> Settings:
         raise _unknown("agent", set(agent) - _AGENT_KEYS)
 
     mode = core.get("coordination_mode", settings.coordination_mode)
-    if mode not in {"off", "observe", "enforce"}:
+    if not isinstance(mode, str) or mode not in {"off", "observe", "enforce"}:
         raise LlmCoordError(
             ErrorCode.CONFIG_INVALID,
             "core.coordination_mode must be off, observe, or enforce",
@@ -165,7 +165,7 @@ def load_settings(path: Path, *, profile_id: str = "default") -> Settings:
         else _bounded_text(raw_model, "agent.model", maximum=256)
     )
     commands = agent.get("commands", settings.agent_commands)
-    if commands not in {"ask", "allow", "off"}:
+    if not isinstance(commands, str) or commands not in {"ask", "allow", "off"}:
         raise LlmCoordError(
             ErrorCode.CONFIG_INVALID, "agent.commands must be ask, allow, or off"
         )
@@ -188,7 +188,9 @@ def load_settings(path: Path, *, profile_id: str = "default") -> Settings:
     explore_effort = agent.get("explore_effort", settings.agent_explore_effort)
     if explore_effort == "task":
         explore_effort = None
-    elif explore_effort is not None and explore_effort not in EFFORT_LEVELS:
+    elif explore_effort is not None and (
+        not isinstance(explore_effort, str) or explore_effort not in EFFORT_LEVELS
+    ):
         raise LlmCoordError(
             ErrorCode.CONFIG_INVALID,
             'agent.explore_effort must be "task" or an effort level, such as low',
@@ -209,7 +211,7 @@ def load_settings(path: Path, *, profile_id: str = "default") -> Settings:
             'agent.review_effort must be "task" or an effort level, such as low',
         )
     web_fetch = agent.get("web_fetch", settings.agent_web_fetch)
-    if web_fetch not in {"ask", "allow", "off"}:
+    if not isinstance(web_fetch, str) or web_fetch not in {"ask", "allow", "off"}:
         raise LlmCoordError(
             ErrorCode.CONFIG_INVALID, "agent.web_fetch must be ask, allow, or off"
         )

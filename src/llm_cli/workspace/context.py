@@ -388,7 +388,7 @@ class SharedCoordinationContext:
                 AND state IN ('applying', 'operator_attention')
             UNION ALL
             SELECT 1 FROM workspace_publications WHERE workspace_id = ?
-                AND operation_state = 'prepared'
+                AND operation_state IN ('prepared', 'operator_attention')
             LIMIT 1
             """,
             (publication_workspace, publication_workspace),

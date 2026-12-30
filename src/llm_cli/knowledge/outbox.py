@@ -28,14 +28,19 @@ def artifact_directory(store: ControlStore) -> Path | None:
 def subscribed(
     connection: sqlite3.Connection, store: ControlStore, checkout: str
 ) -> bool:
-    return (
-        store in _enabled
-        and connection.execute(
-            "SELECT 1 FROM knowledge_subscriptions WHERE checkout_id=? AND enabled=1",
-            (checkout,),
-        ).fetchone()
-        is not None
-    )
+    if store not in _enabled:
+        return False
+    try:
+        return (
+            connection.execute(
+                "SELECT 1 FROM knowledge_subscriptions "
+                "WHERE checkout_id=? AND enabled=1",
+                (checkout,),
+            ).fetchone()
+            is not None
+        )
+    except sqlite3.OperationalError:
+        return False
 
 
 def enqueue_batch(

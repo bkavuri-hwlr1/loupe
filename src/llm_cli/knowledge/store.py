@@ -144,7 +144,8 @@ class KnowledgeStore:
             con.execute(
                 "INSERT INTO knowledge_sources VALUES (?,?,?,1,?,NULL,?,?) "
                 "ON CONFLICT(source_id) DO UPDATE SET "
-                "enabled=1,base_oid=excluded.base_oid",
+                "enabled=1,canonical_path=excluded.canonical_path,"
+                "base_oid=excluded.base_oid,chunker_version=excluded.chunker_version",
                 (source_id, checkout_id, str(root), base_oid, VERSION, now),
             )
             con.execute(

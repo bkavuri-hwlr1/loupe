@@ -70,20 +70,30 @@ def project_search(
         seed = result["results"][0]["path"] if result["results"] else query
         try:
             graph = neighbors(store, checkout, seed, depth=1, current_root=root)
-            edges = graph.get("edges", [])[:MAX_GRAPH_EDGES]
+            raw_edges = graph.get("edges", [])
+            candidate_edges = raw_edges[:MAX_GRAPH_EDGES]
             visible = {
-                key for edge in edges for key in (edge["source"], edge["target"])
+                key
+                for edge in candidate_edges
+                for key in (edge["source"], edge["target"])
             }
-            nodes = [
+            all_visible_nodes = [
                 node for node in graph.get("nodes", []) if node["node_id"] in visible
-            ][:MAX_GRAPH_NODES]
+            ]
+            nodes = all_visible_nodes[:MAX_GRAPH_NODES]
+            kept_node_ids = {node["node_id"] for node in nodes}
+            edges = [
+                edge
+                for edge in candidate_edges
+                if edge["source"] in kept_node_ids and edge["target"] in kept_node_ids
+            ]
             result["graph"] = {
                 "state": graph["state"],
                 "nodes": nodes,
                 "edges": edges,
                 "truncated": bool(graph.get("truncated"))
-                or len(graph.get("edges", [])) > len(edges)
-                or len(visible) > len(nodes),
+                or len(raw_edges) > len(edges)
+                or len(all_visible_nodes) > len(nodes),
             }
             if graph["state"] != "ready":
                 result["notice"] = (

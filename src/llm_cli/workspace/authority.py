@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import pwd
+import re
 import secrets
 import sqlite3
 import stat
@@ -1052,14 +1053,22 @@ def _filesystem(path: Path) -> str:
             raise recovery_error("authority filesystem cannot be verified")
         return buffer.raw[72:88].split(b"\0", 1)[0].decode("ascii")
     if sys.platform.startswith("linux"):
-        matches: list[tuple[int, str]] = []
-        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        escapes = {"040": " ", "011": "\t", "012": "\n", "134": "\\"}
+        matches: list[tuple[int, int, str]] = []
+        for index, line in enumerate(
+            Path("/proc/self/mountinfo").read_text().splitlines()
+        ):
             before, after = line.split(" - ", 1)
-            mount = Path(before.split()[4].replace("\\040", " "))
+            raw_mount = re.sub(
+                r"\\(040|011|012|134)",
+                lambda match: escapes[match.group(1)],
+                before.split()[4],
+            )
+            mount = Path(raw_mount)
             if path == mount or path.is_relative_to(mount):
-                matches.append((len(mount.parts), after.split()[0]))
+                matches.append((len(mount.parts), index, after.split()[0]))
         if matches:
-            return max(matches)[1]
+            return max(matches)[2]
     raise recovery_error("authority filesystem semantics are unknown")
 
 
@@ -2829,6 +2838,7 @@ class PhysicalAuthority:
                 descriptor: int | None = None
                 existed_before = False
                 marker: dict[str, Any] | None = None
+                prior_generation = 0
                 fr_journal: dict[str, Any] | None = None
                 checkout_id: str | None = None
                 bindings: list[sqlite3.Row] = []
@@ -2852,6 +2862,21 @@ class PhysicalAuthority:
                             raise
                         try:
                             marker = private_read(directory / "marker.json")
+                            if marker is None:
+                                prov_path = self._provenance_path(physical.key)
+                                if prov_path.exists():
+                                    validate_private_directory_readonly(
+                                        prov_path.parent
+                                    )
+                                    prov_raw = private_read(prov_path)
+                                    if prov_raw is not None:
+                                        prov_record = parse_provenance_record(
+                                            prov_raw, expected_key=physical.key
+                                        )
+                                        if prov_record.binding == physical.binding:
+                                            prior_generation = max(
+                                                0, prov_record.last_marker_generation
+                                            )
                             fr_raw = private_read(
                                 self._first_registration_path(physical.key)
                             )
@@ -3403,8 +3428,12 @@ class PhysicalAuthority:
                     owner = _Owned(
                         physical,
                         descriptor,
-                        marker or {"generation": 0, "checkout_id": checkout_id},
-                        history_gap=marker is not None,
+                        marker
+                        or {
+                            "generation": prior_generation,
+                            "checkout_id": checkout_id,
+                        },
+                        history_gap=marker is not None or prior_generation > 0,
                     )
                     with self.store.connection() as connection:
                         connection.execute(

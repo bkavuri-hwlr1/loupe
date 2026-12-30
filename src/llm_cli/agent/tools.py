@@ -867,6 +867,8 @@ class ToolBroker:
                     "An exploration helper requests this approval.\n\n" + question
                 )
             answer = self.asker(question).strip()
+            if answer.startswith("No operator answered within the time limit."):
+                return answer
             choice = answer.casefold()
             if choice in {"2", "always", "allow all"}:
                 self.web.approve(host)
@@ -901,6 +903,8 @@ class ToolBroker:
                 "task\n3. Deny\n\nReply with a number or your own answer."
             )
             answer = self.asker(question).strip()
+            if answer.startswith("No operator answered within the time limit."):
+                return _error(answer)
             choice = answer.casefold()
             if choice in {"2", "always", "allow all"}:
                 self._mcp_approved.add(server.name)
@@ -1165,7 +1169,7 @@ class ToolBroker:
         ensure_safe_content(content)
         target = self._write_target(relative, must_exist=False)
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        target.write_bytes(encoded)
         self.usage.writes += 1
         return _ok(f"wrote {relative} ({len(encoded)} bytes)", self.limits)
 
@@ -1180,7 +1184,7 @@ class ToolBroker:
             return denial
         target = self._write_target(relative, must_exist=True)
         try:
-            current = target.read_text(encoding="utf-8")
+            current = target.read_bytes().decode("utf-8")
         except UnicodeDecodeError:
             return _error(f"{relative} is not UTF-8 text")
         ensure_safe_content(current)
@@ -1193,8 +1197,11 @@ class ToolBroker:
                 "include enough surrounding context to make it unique"
             )
         replacement = current.replace(old_text, new_text, 1)
+        encoded = replacement.encode("utf-8")
+        if len(encoded) > self.limits.max_write_bytes:
+            return _error("that content exceeds the per-write size limit")
         ensure_safe_content(replacement)
-        target.write_text(replacement, encoding="utf-8")
+        target.write_bytes(encoded)
         self.usage.writes += 1
         return _ok(f"edited {relative}", self.limits)
 
@@ -1364,6 +1371,8 @@ class ToolBroker:
                     "that command is too long to show for approval; shorten it"
                 )
             answer = self.asker(question).strip()
+            if answer.startswith("No operator answered within the time limit."):
+                return _error(answer)
             choice = answer.casefold()
             if choice in {"1", "y", "yes", "allow", "allow once"}:
                 return None
@@ -1382,6 +1391,8 @@ class ToolBroker:
         denied = self._write_denial(path)
         if denied:
             return denied
+        if excluded_paths(self.worktree, [path], directory_paths=(path,)):
+            return _error("excluded files are not model source")
         target = self._write_target(path, must_exist=False)
         target.mkdir(parents=True, exist_ok=True)
         self.usage.writes += 1
@@ -1393,8 +1404,9 @@ class ToolBroker:
         if denied:
             return denied
         target = self._write_target(path, must_exist=True)
-        ensure_safe_content(target.read_text(encoding="utf-8"))
+        ensure_safe_content(target.read_bytes())
         target.unlink()
+        self._partial_reads.discard(path)
         self.usage.writes += 1
         return _ok(f"deleted {path}", self.limits)
 
@@ -1411,9 +1423,12 @@ class ToolBroker:
         target = self._write_target(destination, must_exist=False)
         if target.exists():
             return _error("rename destination must be absent")
-        ensure_safe_content(origin.read_text(encoding="utf-8"))
+        ensure_safe_content(origin.read_bytes())
         target.parent.mkdir(parents=True, exist_ok=True)
         origin.rename(target)
+        if source in self._partial_reads:
+            self._partial_reads.discard(source)
+            self._partial_reads.add(destination)
         self.usage.writes += 1
         return _ok(f"renamed {source} -> {destination}", self.limits)
 

@@ -320,11 +320,31 @@ class SharedToolBroker(ToolBroker):
         with self.publication_lock:
             if relative not in self._observations:
                 return "the file was not part of this task's edits"
+            is_binary = _binary_content(content)
+            if not is_binary:
+                try:
+                    content.decode("utf-8")
+                except UnicodeDecodeError:
+                    is_binary = True
             try:
-                staged = self._stage(relative, content)
-            except LlmCoordError as exc:
-                return exc.message
+                staged = self._stage(relative, content, mode=self._modes.get(relative))
+            except (LlmCoordError, WorkspaceBrokerError, IdentityError) as exc:
+                return exc.message if isinstance(exc, LlmCoordError) else str(exc)
+            if not staged.is_error:
+                if is_binary:
+                    self._binary.add(relative)
+                else:
+                    self._binary.discard(relative)
             return staged.content if staged.is_error else None
+
+    def _rollback_failed_write(self, snapshot: Mapping[str, object]) -> None:
+        self.restore_usage(
+            {
+                **snapshot,
+                "calls": self.usage.calls,
+                "denied": self.usage.denied,
+            }
+        )
 
     def _invoke_unhooked(
         self, name: str, arguments: Mapping[str, object]
@@ -368,17 +388,17 @@ class SharedToolBroker(ToolBroker):
                     self.guard()
                 result = ToolBroker.invoke(self, name, arguments)
                 if result.is_error and snapshot is not None:
-                    self.restore_usage({**snapshot, **ToolBroker.usage_snapshot(self)})
+                    self._rollback_failed_write(snapshot)
                 return result
             except (WorkspaceBrokerError, IdentityError) as exc:
                 if snapshot is not None:
-                    self.restore_usage({**snapshot, **ToolBroker.usage_snapshot(self)})
+                    self._rollback_failed_write(snapshot)
                 if self.usage.calls == before:
                     self.record_interrupted_call()
                 return _error(f"the shared workspace refused that operation: {exc}")
             except LlmCoordError as exc:
                 if snapshot is not None:
-                    self.restore_usage({**snapshot, **ToolBroker.usage_snapshot(self)})
+                    self._rollback_failed_write(snapshot)
                 if self.usage.calls == before:
                     self.record_interrupted_call()
                 return _error(f"the repository refused that operation: {exc.message}")
@@ -723,7 +743,10 @@ class SharedToolBroker(ToolBroker):
             self._modes = modes
             for relative in [*adopted, *dropped]:
                 self._permissions.pop(relative, None)
-            self._partial_reads.update([*merged, *conflicted])
+            for relative in [*conflicted, *merged]:
+                if len(self._partial_reads) >= self.limits.max_read_files:
+                    break
+                self._partial_reads.add(relative)
         return report
 
     def unresolved(self) -> list[str]:
@@ -1227,7 +1250,8 @@ class SharedToolBroker(ToolBroker):
                 budget.remaining()
                 if relative in self._contents and (
                     self._contents[relative] is None
-                    or self._modes.get(relative) == DIRECTORY_MODE
+                    or self._modes.get(relative) in {DIRECTORY_MODE, SYMLINK_MODE}
+                    or relative in self._binary
                 ):
                     continue
                 if scanned >= self.limits.max_scanned_files:
@@ -1347,6 +1371,13 @@ class SharedToolBroker(ToolBroker):
                         found += 1
         return tree
 
+    def _has_staged_directory_or_children(self, relative: str) -> bool:
+        prefix = relative + "/"
+        return self._modes.get(relative) == DIRECTORY_MODE or any(
+            path.startswith(prefix) and content is not None
+            for path, content in self._contents.items()
+        )
+
     def _typed_read(
         self, relative: str, *, symlink: bool = False, pin_observation: bool = False
     ) -> bytes | None:
@@ -1360,11 +1391,14 @@ class SharedToolBroker(ToolBroker):
             identity, content = self._observe(relative, typed=True)
         if relative in self._contents:
             content = self._contents[relative]
-            kind = (
-                ObjectKind.SYMLINK
-                if self._modes.get(relative) == SYMLINK_MODE
-                else ObjectKind.REGULAR
-            )
+            if self._modes.get(relative) == DIRECTORY_MODE:
+                kind = ObjectKind.DIRECTORY_MARKER
+            elif self._modes.get(relative) == SYMLINK_MODE:
+                kind = ObjectKind.SYMLINK
+            elif content is None:
+                kind = ObjectKind.ABSENT
+            else:
+                kind = ObjectKind.REGULAR
         else:
             kind = identity.kind
         if kind not in {
@@ -1418,7 +1452,11 @@ class SharedToolBroker(ToolBroker):
         content = self._typed_read(relative, symlink=True)
         if content is None:
             return _error("symlink is absent")
-        return _ok(content.decode("utf-8"), self.limits)
+        try:
+            decoded = content.decode("utf-8")
+        except UnicodeDecodeError:
+            return _error("symlink target is not valid UTF-8")
+        return _ok(decoded, self.limits)
 
     def _write_binary(self, arguments: Mapping[str, object]) -> ToolOutcome:
         relative = normalize_changed_path(_string(arguments, "path"))
@@ -1434,6 +1472,8 @@ class SharedToolBroker(ToolBroker):
         denied = self._write_denial(relative)
         if denied:
             return denied
+        if self._has_staged_directory_or_children(relative):
+            return _error("that path is a staged directory")
         if relative in self._partial_reads:
             return _error(
                 "read the complete binary with read_binary before replacing it"
@@ -1470,6 +1510,8 @@ class SharedToolBroker(ToolBroker):
         denied = self._write_denial(relative)
         if denied:
             return denied
+        if self._has_staged_directory_or_children(relative):
+            return _error("that path is a staged directory")
         self._target(relative, allow_symlink=True)
         self._validate_link(relative, content)
         if relative not in self._observations:
@@ -1500,8 +1542,15 @@ class SharedToolBroker(ToolBroker):
         if denial is not None:
             return denial
         content = _string(arguments, "content").encode("utf-8")
-        if self._modes.get(relative) == DIRECTORY_MODE:
+        if self._has_staged_directory_or_children(relative):
             return _error("that path is a staged directory")
+        if (
+            relative in self._binary
+            and relative not in self._contents
+            and relative in self._observations
+            and not self._observations[relative].base.absent
+        ):
+            return _error(f"read {relative} with read_file before replacing it")
         self._target(relative)
         if relative not in self._observations:
             identity, original = self._observe(relative)
@@ -1509,7 +1558,10 @@ class SharedToolBroker(ToolBroker):
                 return _error(f"read {relative} with read_file before replacing it")
             self._remember(relative, identity, original)
         self._parents(relative)
-        return self._stage(relative, content)
+        result = self._stage(relative, content)
+        if not result.is_error:
+            self._binary.discard(relative)
+        return result
 
     def _apply_patch(self, arguments: Mapping[str, object]) -> ToolOutcome:
         relative = normalize_changed_path(_string(arguments, "path"))
@@ -1520,6 +1572,8 @@ class SharedToolBroker(ToolBroker):
         denial = self._write_denial(relative)
         if denial is not None:
             return denial
+        if relative in self._binary:
+            return _error(f"{relative} is binary; use write_binary to replace it")
         self._target(relative)
         current = self._contents.get(relative)
         if current is None:
@@ -1530,7 +1584,10 @@ class SharedToolBroker(ToolBroker):
             )
         if current is None:
             return _error(f"{relative} is absent; use write_file to create it")
-        text = current.decode("utf-8")
+        try:
+            text = current.decode("utf-8")
+        except UnicodeDecodeError:
+            return _error(f"{relative} is not UTF-8 text")
         occurrences = text.count(old_text)
         if occurrences != 1:
             return _error(
@@ -1538,7 +1595,7 @@ class SharedToolBroker(ToolBroker):
                 "include enough surrounding context to make it unique"
             )
         content = text.replace(old_text, new_text, 1).encode("utf-8")
-        return self._stage(relative, content)
+        return self._stage(relative, content, mode=self._modes.get(relative))
 
     def _read_diff(self, arguments: Mapping[str, object]) -> ToolOutcome:
         del arguments
@@ -1630,6 +1687,10 @@ class SharedToolBroker(ToolBroker):
                 if self._modes.get(path) != DIRECTORY_MODE:
                     raise WorkspaceBrokerError("candidate parent is not a directory")
             elif not target.exists():
+                if excluded_paths(self.worktree, [path], directory_paths=(path,)):
+                    raise WorkspaceBrokerError(
+                        "ignored runtime files are not shared source"
+                    )
                 denied = self._write_denial(path)
                 if denied:
                     raise WorkspaceBrokerError(denied.content)
@@ -1641,6 +1702,11 @@ class SharedToolBroker(ToolBroker):
         denied = self._write_denial(relative)
         if denied:
             return denied
+        if excluded_paths(self.worktree, [relative], directory_paths=(relative,)):
+            return _error(
+                "the shared workspace refused that operation: ignored runtime files "
+                "are not shared source"
+            )
         target = self._target(relative)
         if relative in self._contents and self._modes.get(relative) != DIRECTORY_MODE:
             return _error("directory destination already has a staged file")
@@ -1657,6 +1723,8 @@ class SharedToolBroker(ToolBroker):
         denied = self._write_denial(relative)
         if denied:
             return denied
+        if self._has_staged_directory_or_children(relative):
+            return _error("that path is a staged directory")
         # Deletion is authorized against the version already read by this
         # task, including a partial or restored read. Observing the disk here
         # would silently authorize deletion of a concurrent replacement.
@@ -1679,7 +1747,10 @@ class SharedToolBroker(ToolBroker):
             self._validate_link(relative, self._observations[relative].content or b"")
         if _binary_content(self._observations[relative].content):
             self._binary.add(relative)
-        return self._stage(relative, None)
+        result = self._stage(relative, None)
+        if not result.is_error:
+            self._partial_reads.discard(relative)
+        return result
 
     def _rename_file(self, arguments: Mapping[str, object]) -> ToolOutcome:
         source = normalize_changed_path(_string(arguments, "source"))
@@ -1690,10 +1761,13 @@ class SharedToolBroker(ToolBroker):
             denied = self._write_denial(path)
             if denied:
                 return denied
+            if self._has_staged_directory_or_children(path):
+                return _error("that path is a staged directory")
         # Roll back all private state if either side cannot be staged.
         saved = self.usage_snapshot()
+        source_was_partial = source in self._partial_reads
         try:
-            content = self._read(source, pin_observation=source in self._partial_reads)
+            content = self._read(source, pin_observation=source_was_partial)
             if content is None:
                 return _error("source file is absent")
             if (
@@ -1712,6 +1786,11 @@ class SharedToolBroker(ToolBroker):
             if access is not None:
                 self._permissions[destination] = access
             self._stage(source, None)
+            self._partial_reads.discard(source)
+            if source_was_partial:
+                self._partial_reads.add(destination)
+            else:
+                self._partial_reads.discard(destination)
             return _ok(f"staged rename {source} -> {destination}", self.limits)
         except Exception:
             self.restore_usage(saved)
@@ -1781,24 +1860,34 @@ class SharedToolBroker(ToolBroker):
             MAX_SHARED_TEXT_BYTES, self.limits.max_write_bytes
         ):
             return _error("that content exceeds the shared per-file size limit")
+        effective_mode = (
+            ""
+            if content is None
+            else (
+                mode
+                or self._modes.get(relative)
+                or self._observations[relative].base.mode
+                or REGULAR_MODE
+            )
+        )
         proposed = dict(self._contents)
         if content == self._observations[relative].content and (
-            mode is None or mode == self._observations[relative].base.mode
+            effective_mode == (self._observations[relative].base.mode or REGULAR_MODE)
+            if content is not None
+            else self._observations[relative].base.absent
         ):
             proposed.pop(relative, None)
         else:
             proposed[relative] = content
         _check_retained_bounds(self._observations, proposed)
         self._contents = proposed
-        self._modes[relative] = (
-            ""
-            if content is None
-            else (mode or self._observations[relative].base.mode or REGULAR_MODE)
-        )
+        self._modes[relative] = effective_mode
         self.usage.writes += 1
         if relative not in proposed:
             self._modes.pop(relative, None)
             self._permissions.pop(relative, None)
+            if not _binary_content(self._observations[relative].content):
+                self._binary.discard(relative)
             return _ok(
                 f"{relative} matches its observed base; no pending change", self.limits
             )

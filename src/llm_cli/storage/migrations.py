@@ -2051,26 +2051,38 @@ def apply_migrations(
     _validate_migration_set(migrations)
     with immediate_transaction(connection):
         connection.execute(_MIGRATION_TABLE_SQL)
+        applied_rows = connection.execute(
+            "SELECT version, name, checksum FROM schema_migrations ORDER BY version"
+        ).fetchall()
+        known = {migration.version: migration for migration in migrations}
+        for row in applied_rows:
+            version = int(row["version"])
+            migration = known.get(version)
+            if migration is None:
+                raise MigrationError(
+                    f"database schema version {version} is newer than this build"
+                )
+            if row["name"] != migration.name or row["checksum"] != migration.checksum:
+                raise MigrationError(f"migration {version} checksum does not match")
+        applied_versions = {int(row["version"]) for row in applied_rows}
 
-    applied_rows = connection.execute(
-        "SELECT version, name, checksum FROM schema_migrations ORDER BY version"
-    ).fetchall()
-    known = {migration.version: migration for migration in migrations}
-    for row in applied_rows:
-        version = int(row["version"])
-        migration = known.get(version)
-        if migration is None:
-            raise MigrationError(
-                f"database schema version {version} is newer than this build"
-            )
-        if row["name"] != migration.name or row["checksum"] != migration.checksum:
-            raise MigrationError(f"migration {version} checksum does not match")
-
-    applied_versions = {int(row["version"]) for row in applied_rows}
     for migration in migrations:
         if migration.version in applied_versions:
             continue
         with immediate_transaction(connection):
+            already = connection.execute(
+                "SELECT name, checksum FROM schema_migrations WHERE version = ?",
+                (migration.version,),
+            ).fetchone()
+            if already is not None:
+                if (
+                    already["name"] != migration.name
+                    or already["checksum"] != migration.checksum
+                ):
+                    raise MigrationError(
+                        f"migration {migration.version} checksum does not match"
+                    )
+                continue
             for statement in _iter_statements(migration.sql):
                 connection.execute(statement)
             connection.execute(

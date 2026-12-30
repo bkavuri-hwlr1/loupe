@@ -61,6 +61,8 @@ class CodexProvider:
     def model(self) -> str:
         return self._model
 
+    allows_automatic_retries = False
+
     @property
     def input_token_budget(self) -> int:
         """Prompt tokens a request can carry while leaving room for output."""

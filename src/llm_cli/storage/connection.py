@@ -30,27 +30,41 @@ def connect_database(
     for all three so readers do not block the daemon's writer transaction.
     """
 
+    from llm_cli.errors import ErrorCode, LlmCoordError
+
     database_path = Path(path).expanduser()
     try:
-        existing_mode = stat.S_IMODE(database_path.stat().st_mode)
+        metadata = database_path.lstat()
+        if stat.S_ISLNK(metadata.st_mode):
+            raise LlmCoordError(
+                ErrorCode.CONFIG_INVALID,
+                f"security-sensitive path contains a symlink: {database_path}",
+            )
+        existing_mode: int | None = stat.S_IMODE(metadata.st_mode)
     except FileNotFoundError:
         existing_mode = None
-        database_path.parent.mkdir(parents=True, exist_ok=True)
+        database_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     connection = sqlite3.connect(
         database_path,
         timeout=timeout_seconds,
         isolation_level=None,
     )
-    # SQLite creates the file during connect.  Tighten an existing permissive
-    # mode too; control metadata can reveal repository and task identities.
-    if existing_mode != 0o600:
-        database_path.chmod(0o600)
-    connection.row_factory = sqlite3.Row
-    connection.execute("PRAGMA foreign_keys = ON")
-    connection.execute(f"PRAGMA busy_timeout = {max(1, int(timeout_seconds * 1000))}")
-    connection.execute("PRAGMA journal_mode = WAL")
-    connection.execute(f"PRAGMA synchronous = {synchronous}")
-    connection.execute("PRAGMA trusted_schema = OFF")
+    try:
+        # SQLite creates the file during connect.  Tighten an existing permissive
+        # mode too; control metadata can reveal repository and task identities.
+        if existing_mode != 0o600 and not database_path.is_symlink():
+            database_path.chmod(0o600)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(
+            f"PRAGMA busy_timeout = {max(1, int(timeout_seconds * 1000))}"
+        )
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.execute(f"PRAGMA synchronous = {synchronous}")
+        connection.execute("PRAGMA trusted_schema = OFF")
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
